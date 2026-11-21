@@ -164,3 +164,34 @@ copy /Y C:\gta\repo\gta_drive\plugin\MVEBridge.cs "C:\Program Files (x86)\Steam\
 （Mac 侧或面板可见）；剧情演出（cutscene）开始时控制权自动交还、
 演出结束后 MVE 的下一个 drive 类动作会再次自动接管——F9 只是人
 手动拿回方向盘的开关，不再是激活前置。
+
+## 10. 常驻化（推荐做一次，之后开机全自动）
+
+隧道和转发器不用再手动开窗口。仓库里带了三个脚本
+（`gta_drive\relay\` 下），路径默认 `C:\gta\repo`，不同就改文件开头
+的 `REPO` 变量：
+
+```
+:: 一次性安装（登录自启 + 立即运行）：
+C:\gta\repo\gta_drive\relay\win_resident_install.bat
+```
+
+它注册计划任务 `mve-gta-resident`（登录时自动拉起），并立刻启动：
+
+- `win_tunnel_loop.bat` —— SSH 隧道**保活循环**：加了
+  `ServerAliveInterval`/`ExitOnForwardFailure`，半开或断开 10 秒后
+  自动重连，不再出现「窗口挂着但隧道死了」；
+- `win_resident.bat` —— 同时拉起隧道保活窗口和转发器窗口
+  （转发器自带 30s 断流自愈，见其源码）。
+
+验证：
+
+```
+schtasks /query /tn mve-gta-resident
+netstat -ano | findstr "9777 19778"
+```
+
+停止常驻：关掉任务栏里 `mve-gta-tunnel` / `mve-gta-forwarder` 两个
+最小化窗口；或删除计划任务
+`schtasks /delete /tn mve-gta-resident /f`。
+
