@@ -157,16 +157,9 @@ def scene_questions(scene_id: str) -> list[dict[str, Any]]:
                 todo.append(q)
     except Exception:
         pass
-    # 图谱「将做」的题排最前：用户 2026-11-15「人可不可以靠写图谱影响出题」
-    # —— 图谱上 status=unverified 的 req 就是"出过、还没真做出来"的那批，
-    # 自由学先做它们，做完了才轮到书单（下一段会从书单当前单元出题）。
-    try:
-        _head = [str(r["question"]) for r in graph_books.todo_reqs(scene_id)
-                 if str(r.get("question") or "") not in learned_done]
-    except Exception:
-        _head = []
-    _tail = [q for q in todo if q not in _head]
-    return [{"question": q} for q in (_head + _tail)]
+    # 2026-11-18：图谱「将做」排头已删 —— 材料入口只剩背包，没有"将做清单"
+    # 这种预设队列（原版 curriculum 也只有 completed/failed 两本账）。
+    return [{"question": q} for q in todo]
 
 
 def _log_learning_detail(r: dict[str, Any]) -> None:
@@ -259,6 +252,98 @@ def _log_learning_detail(r: dict[str, Any]) -> None:
              f" / 未闭合 {len(_open)} 条"
              + ("（未闭合 = 这轮不算完成，维度 id 留在进度里下轮补）"
                 if _open else "（闭合 → 判完成）"))
+
+
+# ── 种子闭合验收（2026-11-19 用户口径）───────────────────────────────
+# 「在第一个人导入的种子 progress 闭合后，agent 的所有产出物经过 chat，
+#  chat 判定这段对话属不属于 phase 产物；判定成功才分配可推进性；
+#  推不动了就同构原 voyager 重试人导入的种子（mc 任务）。」
+#
+# 为什么读账本而不是再调一次 chat：原版 chat 卡 phase==2（route.ts:37-42 /
+# phase2_chat.py:185-188），种子闭合时 phase 已到 3/4，再调必被 409 拒。
+# 而账本（opusExchanges）里已经记着种子那几轮「产出物经过 chat」的结果 ——
+# mode 是 chat 判的（schema 强制二值），r_site 是它的游程读数。
+# 所以这次验收 **0 次新增 LLM 调用**。
+SEED_RETRY_MAX = 4          # 原版 action_agent_task_max_retries（voyager.py:30）
+
+
+def _seed_verdict_on_close(scene: str, question: str, cur,
+                           max_retries: int) -> str:
+    """种子 progress 闭合后的验收：chat 判「这段产出属不属于 phase 产物」。
+
+    返回 "passable" / "no_sample" / "stuck_final"。
+    推不动 → 原地重做种子，封顶 SEED_RETRY_MAX 次（原版 rollout 语义）。
+    """
+    import curriculum_auto as _ca
+    q = str(question or "")
+
+    # 种子 = 人给的第 0 题（原版 manual 的 input，curriculum.py:322-330）。
+    # 第一次闭合时若种子账还空（人导入未经出题闸门的旧路径），补记一次。
+    if not str(getattr(cur, "seed_task", "") or ""):
+        cur.seed_task = q
+        cur._save()
+
+    def _judge():
+        try:
+            n = len(cur.chat_exchanges() or [])
+        except Exception:
+            n = 0
+        try:
+            r = int(cur.r_site)
+        except Exception:
+            r = 0
+        if n <= 0:
+            return "no_sample", r, n      # 一次过、没问过 chat → 无从判定
+        if r >= _ca.CHAT_PASS_K:
+            return "passable", r, n
+        return "stuck", r, n
+
+    verdict, r, n = _judge()
+    _log(f"[场景学习] 种子闭合验收 → chat 样本 {n} 条 / r_site={r}"
+         f"（阈值 {_ca.CHAT_PASS_K}）→ {verdict}")
+    if verdict != "stuck":
+        cur.seed_verdict = verdict
+        cur._save()
+        return verdict
+
+    # 推不动：原地重做（原版 rollout 封顶 4 次；是重做同一条，不是换题 ——
+    # inference 的 while progress < len(sub_goals) 里失败不推进 progress，
+    # 下一轮拿到的还是这一条）
+    prev_n = n
+    while int(getattr(cur, "seed_retry_streak", 0) or 0) < SEED_RETRY_MAX:
+        cur.seed_retry_streak = int(getattr(cur, "seed_retry_streak", 0) or 0) + 1
+        cur._save()
+        _log(f"[场景学习] 种子没在推进产物（r_site={r} < {_ca.CHAT_PASS_K}）"
+             f" → 重做第 {cur.seed_retry_streak}/{SEED_RETRY_MAX} 次"
+             "（原版 rollout 原地重试）")
+        try:
+            _run_one(q, scene, max_retries=max_retries,
+                     critique="上一轮对话没有推进承诺（chat 判定在换落点）；"
+                              "重做时先把承诺重新落实成可验证的行为",
+                     milestone_retry=True)
+        except Exception as e:
+            _log(f"[场景学习] 种子重做异常：{type(e).__name__}: {e}")
+            break
+        verdict, r, n = _judge()
+        if n <= prev_n:
+            _log("[场景学习] 重做后没有新的 chat 样本 → 停止重试"
+                 "（无从判定就不烧，也不误判）")
+            cur.seed_verdict = "no_sample"
+            cur._save()
+            return "no_sample"
+        prev_n = n
+        if verdict == "passable":
+            _log(f"[场景学习] 种子重做后 chat 判定可推进（r_site={r}）→ 验收通过")
+            cur.seed_verdict = "passable"
+            cur._save()
+            return "passable"
+
+    cur.seed_verdict = "stuck_final"
+    cur._save()
+    _log(f"[场景学习] ★ 停机信号：种子重做 {cur.seed_retry_streak} 次后 chat 仍判"
+         f"「没有推进 phase 产物」（r_site={r}，阈值 {_ca.CHAT_PASS_K}）"
+         "—— 交人回看分段 session；循环按原版继续（不硬停）。")
+    return "stuck_final"
 
 
 def _light_up_milestone(scene: str, question: str, db_path: str,
@@ -364,34 +449,9 @@ def _light_up_milestone(scene: str, question: str, db_path: str,
              f"{type(e).__name__}: {e}")
         return False
     _light_up_milestone._fail_streak = 0      # 成功清零失败计数
-    # 课程推进（原版 voyager.py:417 progress = len(completed_tasks) 同构）：
-    # 里程碑成功 = 这道题做成了，exercise 账必须记上 —— 与 attach_phase_nodes
-    # 判过回写同一段逻辑（unit_of_proposed → locate≥0.45 → record_solved）。
-    # 之前只点亮 topic 节点、不写单元账 → graph_books 进度恒 0/1 → 出题器
-    # 永远锁在同一单元（实测 Scene S 同考点连出 3 题，2026-11-17）。
-    try:
-        import hashlib as _hl_l
-        import graph_books as _gb_l
-        import graph_curriculum as _gc_l
-        _mid_l = str(_gb_l.unit_of_proposed(scene, question) or "")
-        if not _mid_l:
-            _cand_l = (_gb_l.locate(scene, question).get("candidates") or [])
-            if _cand_l and float(_cand_l[0].get("score") or 0) >= 0.45:
-                _mid_l = str(_cand_l[0]["unit"])
-        if _mid_l:
-            _bid_l, _i_l = _gb_l.parse_unit_key(_mid_l)
-            _tag_l = _hl_l.md5(str(question).encode("utf-8")).hexdigest()[:8]
-            _eid_l = f"gen:{scene}:{_bid_l}:{_i_l}:{_tag_l}"
-            _gc_l.record_solved(scene, _eid_l, module_id=_mid_l,
-                                req_id=str((r0 or {}).get("req_id") or ""),
-                                verified=True, problem=question)
-            _log(f"  · 单元记账：{_mid_l} ← exercise:{_eid_l}（verified，"
-                 "书单进度推进，下一单元解锁）")
-        else:
-            _log("  · 单元记账：提题账/词面都归不到单元 → 本题不计入进度"
-                 "（milestone 点亮保留）")
-    except Exception as e:
-        _log(f"  · 单元记账失败（不阻断点亮）：{type(e).__name__}: {e}")
+    # 2026-11-18：书单单元账（unit_of_proposed → record_solved）已删 ——
+    # 材料入口只剩背包，进度不再按「书单单元」记，而是按会话装格
+    # （curriculum_auto.recall_session，在 update_exploration_progress 里）。
     _log("[场景学习] 里程碑任务成功：重跑取到真数 → 节点点亮变实"
          "（组合复合技能入库由本轮 learn_orchestrate achieved 分支自动完成）。")
     return True
@@ -544,9 +604,32 @@ def main() -> int:
                          f" 个未闭合维度 → 驾驶舱优先闭合它们"
                          f"（而不是自由出题）")
                     _before = set(_ms.load_progress(scene, _tgt))
-                    for _d in _unclosed:
+                    # 2026-11-24：逐条选题，不再按骨架原序一次跑完 —— 每闭合/
+                    # 失败一条就重选，判词一变下一条就变（原版 spec-examiner
+                    # priorIterations 语义：不同回答走不同路径）。骨架仍冻结，
+                    # 变的只是"这一轮先攻哪条"。
+                    _tried_ids: set[str] = set()
+                    _cap = max(1, len(_unclosed))
+                    _guard = 0
+                    while True:
                         if _asked_to_stop():
                             break
+                        _pick = _ms.next_dimension(scene, _tgt,
+                                                   unclosed=_unclosed,
+                                                   db_path=_dbp,
+                                                   exclude=_tried_ids)
+                        if not _pick:
+                            break
+                        _d = _pick.get("dimension") or {}
+                        _did = str(_d.get("id") or "")
+                        if _did:
+                            _tried_ids.add(_did)
+                        _guard += 1
+                        if _guard > _cap:
+                            # 同一轮里同一条被反复选中 → 硬上限兜底，交回整题记账
+                            _log("[场景学习] 维度选题达到本轮上限，交回整题记账")
+                            break
+                        _log(f"[场景学习] 选题依据：{_pick.get('why')}")
                         iteration += 1
                         tried_this_run.add(_tgt)
                         _log(f"\n----- 场景学习 · Scene {scene} · 里程碑维度："
@@ -623,6 +706,41 @@ def main() -> int:
                             # 里程碑任务成功：点亮解锁 → 清锚点 → 本轮直接降级
                             # 自由出题，等下一次人导入立新锚点。
                             _ms.clear_current_target(scene)
+                            # ★ 2026-11-18（用户拍板「第一个 123 已促成 → 自由学
+                            #   可续上」）：里程碑重跑成功 = 原版 inference 的
+                            #   「最后一条子目标 rollout 成功」—— progress =
+                            #   len(completed_tasks)（curriculum.py:133-135）必须
+                            #   记账。之前只点亮节点不进 curriculum 账，种子闸门
+                            #   永远拦着自由学（实测 07:54 循环如实退出）。
+                            try:
+                                cur.update_exploration_progress(
+                                    {"task": _tgt, "success": True,
+                                     "critique": ""})
+                            except Exception as _e:
+                                _log("[场景学习] 里程碑入 completed 账失败："
+                                     f"{_e.__class__.__name__}: {_e}")
+                            # 轨迹账回写点亮（2026-11-18）：里程碑点亮是
+                            # 事后事件，learn_trace 那行落盘时还不知道 ——
+                            # 这里补 lit=True，轨迹页才能显示「已点亮」。
+                            try:
+                                import learn_trace as _lt2
+                                _lt2.mark_lit(scene, _tgt)
+                            except Exception:
+                                pass
+                            # ★ 2026-11-19：种子 progress 闭合 → 验收。
+                            #   chat 判「这段产出属不属于 phase 产物」= 可推进性，
+                            #   0 次新增调用（读 opusExchanges 账本，mode 是 chat
+                            #   判的）。推不动 → 原地重做种子，封顶 4 次。
+                            #   只在种子闭合这一次做：容量事件（背包满）不参与。
+                            _seed_q = str(getattr(cur, "seed_task", "") or "")
+                            if (not str(getattr(cur, "seed_verdict", "") or "")
+                                    and (not _seed_q or _seed_q == str(_tgt))):
+                                try:
+                                    _seed_verdict_on_close(scene, _tgt, cur,
+                                                           max_retries)
+                                except Exception as _e:
+                                    _log("[场景学习] 种子验收失败（不拦循环）："
+                                         f"{_e.__class__.__name__}: {_e}")
                         # 未成功：不解锁；失败计数/换题由 _light_up_milestone
                         # 内部按原版处置（挂冷却），本轮落到下面的自由出题。
                 # 成功或已点亮 → 落到下面的自由出题
@@ -645,27 +763,31 @@ def main() -> int:
                   + [q for q in retries if q not in tried_this_run])[:units]
         _is_new_task = False
         if not queued and args.curriculum != "queue":
-            # 队列空了 → **自由学**：图谱将做 → 书单当前单元。
+            # 队列空了 → **自由学**：只剩一个入口（graph_books.next_task →
+            # curriculum_auto.propose_for → 出题器）。2026-11-18 起没有
+            # 「图谱将做」「书单当前单元」两条分支了：材料入口只剩背包。
             # 用户 2026-11-15 原话「我点这个按钮其实就是自由学呀，不用多做一个
             # 按钮」——所以这条口径就长在驾驶舱这条链上，不再另开入口。
-            # 原来这里直接 `queued = []` 落给 LLM 自由出题：书单只是作为"观察
-            # 文本"（_curriculum_text）喂进去，出什么题由模型自由定，不保证
-            # 覆盖下一个未学单元 → 709 个单元永远 0 进度、书单推不动。
             try:
                 _nt = graph_books.next_task(scene,
                                             llm=graph_books.default_llm)
             except Exception as e:
                 _nt = {"ok": False, "error": f"{type(e).__name__}: {e}"}
             if _nt.get("ok") and _nt.get("question"):
-                queued = [str(_nt["question"])]
+                # 来源必须显式标 auto：出题器给的是**系统题**，不能顶
+                # 「人导入的种子」那个位（curriculum_auto 按这个字段判，
+                # 见 `_SEED_ORIGINS`）。2026-11-18 前这里塞的是裸字符串，
+                # 于是系统题在 progress==0 时冒充了第一个 123 的入口。
+                queued = [{"question": str(_nt["question"]), "origin": "auto"}]
                 # 自由学出的题是**新题**：让 learn_orchestrate 走 register
                 # (force_new=True)，跳过「归题找回」—— 否则词面相近的两道
                 # 数学题会共用一个 req，追问历史与 addressed 全串在一起
                 # （2026-11-15 实测：「2/3 × 9/8」被归到「3 的 6 次方」）。
                 _is_new_task = True
-                _log(f"[场景学习] 自由学选题（{_nt.get('source')}）"
+                _log(f"[场景学习] 自由学选题（{_nt.get('source')}；"
+                     "系统题，不占种子位）"
                      + (f" · {_nt['unit']}" if _nt.get("unit") else "")
-                     + f"：{queued[0][:70]}")
+                     + f"：{queued[0].get('question', queued[0])[:70]}")
             else:
                 queued = []
                 _log("[场景学习] 自由学提不出题（"
@@ -698,6 +820,10 @@ def main() -> int:
                         "（工作区没数据 / LLM 不可用 / 连续 5 次解析失败）")
                      + " —— 如实退出，不硬凑。")
                 break
+        # 2026-11-19 撤：这里原来有一段「存箱批 → 重跑种子」的判定消费块，
+        # 已删除。原因：容量事件（背包满 33）与验收语义无关，且与「种子闭合处
+        # 验收 + 封顶重试」形成两个触发点 —— 同一件事两条路，迟早互相踩。
+        # 存箱现在只归档；种子验收归 _light_up_milestone。
         tried_this_run.add(task)
         # 重试题把上次的失败评语带回去当 critique 初值（原版把 critique 拼进
         # 下一次 rollout 的同一条通路）。
@@ -739,6 +865,15 @@ def main() -> int:
         _log(f"[场景学习] 进度 {iteration}/{max_iter}：已完成 "
              f"{len(cur.completed_tasks)} / 失败 {len(cur.failed_tasks)}"
              + ("（失败→Skipping to next task）" if not info.get("success") else ""))
+        # progress==0 游程兜底（2026-11-18 浅蔚口径）：原版 skip 无限次也不停
+        # （curriculum.py:342-344 只换题），但类图灵测试的自由学需要「连续无
+        # 进展就停、交人看分段 session」。口径：progress = len(completed_tasks)
+        # （原版 :133-135）；种子结论判定未过也计入游程（同一提交点）。
+        if cur.fail_streak >= curriculum_auto.FAIL_STREAK_STOP:
+            _log(f"\n[场景学习] 连续 {cur.fail_streak} 轮无进展（progress==0 "
+                 f"游程 ≥ {curriculum_auto.FAIL_STREAK_STOP}）—— 如实停，交人看"
+                 "最近失败评语与分段 session。")
+            break
     return 0
 
 if __name__ == "__main__":

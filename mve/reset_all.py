@@ -134,6 +134,18 @@ TARGETS = [
     ("knowledge_graph.json", "图谱缓存（可由种子 + 上面两项重建）"),
     # ---- 曲线与记录 ----
     ("run_log.jsonl", "运行日志（判据层曲线数据源）"),
+    # ⚠️ 2026-11-25 补：learn_trace 是 11-18 换的新主账（一次 learn 一行），
+    # 当时只补进了**按场景清**的 SCENE_ROWS（见 :369），忘了补进全清
+    # TARGETS —— 实测后果：点「清库」后 run_log / 技能 / 课程账全没了，
+    # 轨迹页还挂着 19 轮旧轨迹（用户：「怎么我清库轨迹没有不见」）。
+    # 轨迹页读的就是这份账，全清不清它就是一条对不上的旧曲线。
+    ("learn_trace.jsonl", "学习轨迹账（learn_trace：P1/P2/取数/里程碑/gate）"),
+    # 同批漏掉的两本失败账（都不是缓存，是学习结果）：
+    #   failed_tasks   —— 出题器据此「别出这些」，不清它新库还按旧失败避开。
+    #   failure_ledger —— planner 的失败原因账（改路依据），不清它下一轮
+    #                     还照着上一轮的失败改路线。
+    ("failed_tasks.json", "出题器的失败题账（「别出这些」的依据）"),
+    ("failure_ledger.json", "失败原因账（planner 改路依据）"),
     ("coach_log.jsonl", "人导入历史 + 消费记录（学习曲线数据源）"),
     # 裸考记录：**考核线的真正数据源**。不清它，清档后"真实水平"还留着
     # 上一轮的成绩 —— 摸底就白摸了，出题器会照着旧画像选题，而技能库是空的。
@@ -364,6 +376,9 @@ FULL_RESET_DIRS = [
 #   (文件名, 场景字段名, 说明)
 SCENE_ROWS = [
     ("run_log.jsonl", "scene", "每轮作答（练习线）"),
+    # 2026-11-19 补：learn_trace 是 11-18 新账（一次 learn 一行），上线时
+    # 漏进了按场景清单 —— 清库后 hero KPI / 课程曲线会残留旧场景行。
+    ("learn_trace.jsonl", "scene", "学习轨迹（fetch/P1/P2/点亮/gate）"),
     ("causal_timeline.jsonl", "scene", "行动因果时间线"),
     ("coach_log.jsonl", "root_scene", "人导入历史 + 消费记录"),
     ("topic_mastery.jsonl", "root_scene", "掌握库（每个节点的进度 / 完成情况）"),

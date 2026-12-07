@@ -77,13 +77,13 @@ def _quiz_http(messages: list[dict[str, str]], *, temperature: float = 0.6,
     if base:
         # 猫娘桥：OpenAI 兼容 /v1/chat/completions（前序边界：HTTP 不 fork）
         key = os.getenv("MVE_QUIZ_API_KEY", "")
-        model = os.getenv("MVE_QUIZ_MODEL", "glm-4-flash")
+        model = os.getenv("MVE_QUIZ_MODEL", "glm-4.5-flash")
         url = base.rstrip("/") + "/chat/completions"
     else:
         # MVE 自有智谱
         key = os.getenv("ZHIPU_API_KEY", "")
         base_u = os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")
-        model = os.getenv("ZHIPU_MODEL", "glm-4-flash")
+        model = os.getenv("ZHIPU_MODEL", "glm-4.5-flash")
         url = base_u.rstrip("/") + "/chat/completions"
 
     if not key:
@@ -150,6 +150,20 @@ def _entity_block() -> str:
 # 当前库真实 schema（生成参考 SQL 的唯一事实来源；跟着库走，换库自动更新）
 # ---------------------------------------------------------------------------
 def _active_db() -> Path:
+    """出题要用的库：**跟当前场景走**。
+
+    2026-11-28：原来只读 db_config.json（VLML 库），于是在场景 O（BIRD 60 表
+    sqlite）里自动出题，出的还是 Valorant 的题 —— 出题侧的库必须和裁判侧、
+    取数侧是同一个。场景 A（VLML 域）的 profile 本身就返回当前 VLML 库，
+    行为不变。
+    """
+    try:
+        import scene_profile
+        p = str(scene_profile.profile().get("db_path") or "")
+        if p:
+            return Path(p)
+    except Exception:
+        pass
     cfg = HERE / "db_config.json"   # db_config.json 与 open_quiz.py 同目录（mve/）
     try:
         obj = json.loads(Path(cfg).read_text(encoding="utf-8"))
@@ -168,32 +182,41 @@ def _active_db() -> Path:
     return DEFAULT_DB
 
 
-_SCHEMA_CACHE: str | None = None
+# 按**库路径**缓存（原先是模块级单例：换场景后仍返回旧库的 schema，
+# 2026-11-28 在场景 O 上实测到 —— 60 张表的库，提示里还是 Valorant 的表）
+_SCHEMA_CACHE: dict[str, str] = {}
 
 
 def _schema_block() -> str:
     """当前库所有真实表与列（连接库实查；照抄伴学 entity_catalog 的"实查不写死"原则）。"""
-    global _SCHEMA_CACHE
-    if _SCHEMA_CACHE is not None:
-        return _SCHEMA_CACHE
+    db = str(_active_db())
+    if db in _SCHEMA_CACHE:
+        return _SCHEMA_CACHE[db]
     try:
-        import duckdb
-        con = duckdb.connect(str(_active_db()), read_only=True)
-        tables = sorted(str(r[0]) for r in con.execute("show tables").fetchall())
+        import db_switch
         lines = []
-        for t in tables:
-            try:
-                cols = sorted(str(r[0]) for r in con.execute(
-                    f'DESCRIBE "{t}"').fetchall())
-            except Exception:
-                cols = []
+        for t in db_switch.list_tables(db):
+            cols = sorted(db_switch.table_columns(db, t))
             lines.append(f"- {t}: {', '.join(cols)}")
-        con.close()
-        block = "\n".join(lines)
+        block = "\n".join(lines) or "（库里没有表）"
     except Exception as e:
-        block = f"（无法读取库 schema：{e}）"
-    _SCHEMA_CACHE = block
+        block = f"（无法读取库 schema：{type(e).__name__}: {e}）"
+    _SCHEMA_CACHE[db] = block
     return block
+
+
+def _caveats_block() -> str:
+    """VLML 专用的坑位表 —— 只在 VLML 域拼。
+
+    那张表写的是 rounds / map_name / agg_* 这些 Valorant 表名；场景 O 的
+    BIRD 库里一张都没有，照抄进去等于让出题模型按不存在的表写 reference_sql
+    （生成即被 _validate_sql 淘汰）。
+    """
+    try:
+        import scene_profile
+        return _SCHEMA_CAVEATS if scene_profile.profile().get("kind") == "vlml" else ""
+    except Exception:
+        return _SCHEMA_CAVEATS
 
 
 _SCHEMA_CAVEATS = (
@@ -234,8 +257,8 @@ def _validate_sql(sql: str) -> tuple[bool, str]:
     if not s.lower().lstrip().startswith("select"):
         return False, "reference_sql 不是以 SELECT 开头"
     try:
-        import duckdb
-        con = duckdb.connect(str(_active_db()), read_only=True)
+        import db_switch
+        con, _engine = db_switch.open_readonly(str(_active_db()))
         try:
             rows = con.execute(s).fetchall()
         finally:
@@ -353,7 +376,7 @@ def _build_messages(topic: dict[str, Any], *, attempt: int, last_question: str =
     system += (
         "\n\n【真实 schema——reference_sql 的表名/列名只能从这里选】\n"
         f"{_schema_block()}\n\n"
-        f"{_SCHEMA_CAVEATS}"
+        f"{_caveats_block()}"
     )
     scene_line = ""
     if scene_text:

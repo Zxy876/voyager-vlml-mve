@@ -49,9 +49,13 @@ def _repo_root(scene: str = "S") -> Path:
             p = Path(ds)
             if p.exists():
                 sub = p / "mve"
-                if (sub / "skill_store.py").exists():
-                    return sub          # GitHub 完整仓库：模块在 mve/ 子目录
-                if (p / "skill_store.py").exists():
+                if p.is_dir():
+                    if (sub / "skill_store.py").exists():
+                        return sub      # GitHub 完整仓库：模块在 mve/ 子目录
+                    if (p / "skill_store.py").exists():
+                        return p
+                    # 代码仓库场景（DEV 一类）：data_source 直接就是仓库根。
+                    # 与 S 的差别只是"模块在哪一层"，判据仍是场景契约。
                     return p
     except Exception:
         pass
@@ -67,21 +71,22 @@ def _flat(s: str) -> str:
     return re.sub(r"\s+", "", str(s or ""))
 
 
-def _safe_path(fname: str) -> Path | None:
+def _safe_path(fname: str, repo: Path | None = None) -> Path | None:
     """只允许本仓库内的相对路径；拒绝绝对路径与 .. 逃逸。"""
+    root = Path(repo).resolve() if repo else REPO
     f = str(fname or "").strip()
     if not f or f.startswith("/") or ".." in Path(f).parts:
         return None
-    p = REPO / f
+    p = root / f
     try:
-        p.resolve().relative_to(REPO)
+        p.resolve().relative_to(root)
     except ValueError:
         return None
     return p if p.exists() else None
 
 
 # ---------------------------------------------------------------- 1) 行引用
-def verify_ref(r: dict) -> dict:
+def verify_ref(r: dict, repo: Path | None = None) -> dict:
     """核一条 file:line 证据。
 
     r = {"file": "skill_store.py", "line": 123,
@@ -90,7 +95,7 @@ def verify_ref(r: dict) -> dict:
     返回 {"ok": bool, "file":…, "line":…, "reason": str, "found": 归一后的实际内容}
     """
     out = {"file": r.get("file"), "line": r.get("line"), "ok": False, "reason": ""}
-    p = _safe_path(str(r.get("file") or ""))
+    p = _safe_path(str(r.get("file") or ""), repo)
     if p is None:
         out["reason"] = "文件不存在或路径越界（只认仓库内相对路径）"
         return out
@@ -122,11 +127,42 @@ def verify_ref(r: dict) -> dict:
 
 
 # ---------------------------------------------------------------- 2) 真跑
-def verify_run(r: dict, *, timeout: int = 60) -> dict:
-    """核一段真跑证据：python -c <code>，退出码 0 且 stdout 含 expect 片段。
+def verify_run(r: dict, *, timeout: int = 60,
+               repo: Path | None = None) -> dict:
+    """核一段真跑证据，退出码 0 且 stdout 含 expect 片段。
 
     r = {"code": "import skill_store; ...", "expect": "…"}   # expect 可选
+    r = {"cmd": "python -m pytest -q tests", "expect": "5 passed"}
+        —— 代码仓库场景（DEV）：环境就是编译器，走 code_env 同一个执行器；
+           cwd 锁在仓库内、白名单首词、超时与输出截断跟面板完全一致。
     """
+    cmd = str(r.get("cmd") or "").strip()
+    if cmd:
+        try:
+            import code_env as _ce
+        except Exception as e:
+            return {"ok": False,
+                    "reason": "执行器不可用：%s: %s" % (type(e).__name__, e),
+                    "stdout": "", "exit": None}
+        root = Path(repo).resolve() if repo else REPO
+        res = _ce.run(cmd, repo=root,
+                      cwd=str(r.get("cwd") or ""),
+                      timeout=min(int(timeout),
+                                  int(r.get("timeout") or timeout)))
+        out = {"ok": False, "reason": "",
+               "stdout": str(res.get("stdout") or "")[-2000:],
+               "exit": res.get("code")}
+        if not res.get("ok"):
+            out["reason"] = ("命令未通过：exit %s｜%s"
+                             % (res.get("code"),
+                                (res.get("stderr") or res.get("why") or "")[-300:]))
+            return out
+        expect = str(r.get("expect") or "").strip()
+        if expect and _flat(expect) not in _flat(res.get("stdout") or ""):
+            out["reason"] = "输出不含期望片段：期望 %s" % _flat(expect)[:80]
+            return out
+        out["ok"] = True
+        return out
     code = str(r.get("code") or "").strip()
     out = {"ok": False, "reason": "", "stdout": "", "exit": None}
     if not code:
@@ -140,7 +176,8 @@ def verify_run(r: dict, *, timeout: int = 60) -> dict:
     try:
         cp = subprocess.run(
             [sys.executable, "-c", code],
-            cwd=str(REPO), capture_output=True, text=True, timeout=timeout,
+            cwd=str(Path(repo).resolve() if repo else REPO),
+            capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         out["reason"] = f"真跑超时（>{timeout}s）"
@@ -162,7 +199,7 @@ def verify_run(r: dict, *, timeout: int = 60) -> dict:
 
 
 # ---------------------------------------------------------------- 3) 组合
-def verify_claim(c: dict) -> dict:
+def verify_claim(c: dict, repo: Path | None = None) -> dict:
     """核一组证据（全部通过才算闭合）。
 
     c = {"refs": [ref, ...], "run": run或None}
@@ -176,11 +213,12 @@ def verify_claim(c: dict) -> dict:
         return {"ok": False, "checks": [], "reason": "空证据：至少要有一条 file:line 引用或一段真跑"}
     ok = True
     for r in refs:
-        res = verify_ref(r if isinstance(r, dict) else {})
+        res = verify_ref(r if isinstance(r, dict) else {}, repo)
         checks.append({"kind": "ref", **res})
         ok = ok and res["ok"]
     if c.get("run"):
-        res = verify_run(c["run"] if isinstance(c["run"], dict) else {})
+        res = verify_run(c["run"] if isinstance(c["run"], dict) else {},
+                         repo=repo)
         checks.append({"kind": "run", **res})
         ok = ok and res["ok"]
     first_fail = next((x["reason"] for x in checks if not x.get("ok")), "")

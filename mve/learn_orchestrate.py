@@ -170,6 +170,32 @@ def _answer_text(obs: list[dict[str, Any]], *, ok_only: bool = False) -> str:
     return ""
 
 
+def _verify_claim_from_obs(obs: list[dict[str, Any]]) -> dict | None:
+    """从**原始**观察的 RESULT 里取结构化证据（2026-11-18）。
+
+    场景 S 的答案是 `json.dumps(RESULT)`（见 `_answer_text`）——学生交的是
+    程序，没有「答案文本末尾」这个书写面，所以证据必须能长在 RESULT 里：
+        RESULT = {..., "verify": {"refs": [{"file": "x.py", "line": 68,
+                                            "expect": "def _is_abs"}],
+                                  "run": {...}}}
+    兼容键名 verify / mve_verify / evidence，也接受裸 refs 列表。
+    优先读原始 data（观察里的 data 已被截到 600 字，靠不住），取不到再由
+    `_gate_texts` 的 fenced ```mve_verify``` 块兜底（向后兼容）。
+    """
+    for o in reversed(obs or []):
+        d = (o or {}).get("data")
+        if not isinstance(d, dict):
+            continue
+        for k in ("verify", "mve_verify", "evidence"):
+            v = d.get(k)
+            if isinstance(v, dict) and ("refs" in v or "run" in v):
+                return v
+            if (isinstance(v, list) and v and isinstance(v[0], dict)
+                    and "file" in v[0]):
+                return {"refs": v}
+    return None
+
+
 def _has_real(obs: list[dict[str, Any]]) -> bool:
     """至少一次观察取到了**真数**（批判据复用 critic.has_real_data，不重造）。"""
     if not obs:
@@ -975,6 +1001,133 @@ async def _p2_critic(*, question: str, spec: str,
     return out
 
 
+# ── Phase2 chat（2026-11-17）：agent 以「学生」身份问一句 ────────────────────
+# 同构 maieutic `chat/route.ts`：门 phase==2、五段输入、**只追加 exchange**。
+# 分工（用户定）：**人**在人导入口拆骨架；**agent** 在 phase2 写码并提问 ——
+# agent 就是原版里坐在 IDE 前的那个学生，所以发问器不需要新设计。
+# mode 由 chat 判（`schemas.ts:397`），这里不预设 —— 预设就等于刷 r_site。
+
+def _p2_chat_llm() -> Callable:
+    """Phase2 chat 的默认 LLM 适配器（2026-11-18 接上，原助产士同构缺角）。
+
+    chat 是 r_site（会话格封点账本）的唯一数据源 —— 之前调用链上没人传 llm，
+    永远 no_llm、exchanges 永远空、r_site 永远 0，档 B 整个是死代码。
+    chat 是苏格拉底短问答（输出被 maieutic_gate._parse 解析成 {mode,response}）：
+    全局同一模型（ZHIPU_MODEL=glm-4.6）、关思考、预算给足正文。
+    mode 判定仍只由 chat 自己做（红线 C3），这里只提供可调的模型。
+    """
+    from llm_client import chat as _chat
+    import os as _os
+
+    def _call(messages: list[dict[str, str]]) -> str:
+        return _chat(messages, temperature=0.3, max_tokens=1200, timeout=90.0,
+                     model=_os.getenv("ZHIPU_MODEL", "glm-4.5-flash"),
+                     thinking={"type": "disabled"})
+    return _call
+
+
+def _p2_chat_ask(*, scene_id: str, topic_id: str, question: str, spec: str,
+                 code: str, obs: list[dict[str, Any]], result: Any,
+                 critique: str, round_i: int,
+                 llm: Callable | None) -> dict[str, Any]:
+    """问一句，记一笔，返回读数。任何异常都不影响 Phase2 主流程。"""
+    try:
+        import phase2_chat as _pc
+    except Exception:
+        return {}
+    if not _pc.enabled():
+        return {}
+    try:
+        _err, _data, _res, _keys = _p2_round_facts(list(obs or []), result, code)
+        ask = _pc.build_student_message(err=_err, critique=critique,
+                                        code=code, spec=spec)
+        import hashlib as _hl
+        tid = str(topic_id or "") or ("learn_" + _hl.md5(
+            str(question or "").encode("utf-8")).hexdigest()[:12])
+        d = _pc.state_dir_for(scene_id)
+        exs = _pc.load_exchanges(d, tid)
+        r = _pc.chat(prompt_text=str(question or ""), spec_text=spec,
+                     current_code=code, student_message=ask,
+                     recent_exchanges=exs, phase=2,
+                     llm=llm or _p2_chat_llm())
+        if not r.get("mode"):
+            print("  · Phase2 第 %d 轮：chat 未成立（%s），不记账"
+                  % (round_i, str(r.get("refused") or "?")), flush=True)
+            return {"refused": r.get("refused"), "ask": ask, "topic": tid}
+        _pc.append_exchange(d, tid, r["exchange"], spec_text=spec, code=code)
+        exs2 = _pc.load_exchanges(d, tid)
+        n2 = _pc.chat_streak(exs2)
+        print("  · Phase2 第 %d 轮：chat 判 %s（连续 %d 轮）｜问：%s"
+              % (round_i, r["mode"], n2, ask[:80]), flush=True)
+        return {"topic": tid, "mode": r["mode"], "ask": ask,
+                "response": str(r.get("response") or "")[:400],
+                "response_full": str(r.get("response") or "")[:1600],
+                "r_site": n2}
+    except Exception as e:
+        print("  · Phase2 第 %d 轮：chat 异常（%s: %s），已跳过"
+              % (round_i, type(e).__name__, e), flush=True)
+        return {}
+
+
+def _p2_chat_finish(*, scene_id: str, topic_id: str, question: str,
+                    out: dict[str, Any]) -> None:
+    """收尾：记「刚做完哪道题 + 游程」的指针，供出题侧读 r_site。"""
+    try:
+        import phase2_chat as _pc
+    except Exception:
+        return
+    try:
+        tid = str((out.get("chat") or {}).get("topic") or topic_id or "")
+        if not tid:
+            return
+        n2 = int((out.get("chat") or {}).get("r_site") or 0)
+        _pc.record_last_topic(_pc.state_dir_for(scene_id), tid,
+                              r_site=n2, question=str(question or ""))
+    except Exception:
+        pass
+
+
+def _land_final_code(out: dict[str, Any], *, topic_id: Any,
+                     scene_dir: Any, question: Any = "") -> None:
+    """Phase2 finalCode 落盘（成功/失败两条路径共用）。
+
+    ★ 2026-11-25（dev 工作台落盘，用户口径「dev 这边一直没有落盘」）：
+      Phase2 交的 finalCode 就是原版学生在 IDE 里写的那份文件 —— 它必须
+      落进场景仓库，否则工作台（MVE_WB_ROOT=/root/mve-dev/range）永远只
+      看见空目录。落点 <topic_id>/main.py（+_meta.json）；与学生在程序里
+      自己 write_file 的产物并存，互不覆盖。不吃「跑没跑通」：交了什么就
+      落什么，人才能在工作台里打开、跑、看预览。
+    """
+    if not str(out.get("code") or "").strip() or not str(scene_dir or "").strip():
+        return
+    _land_dir = str(topic_id or "").strip() or "learn"
+    try:
+        import code_env as _ce_land
+        _land = _ce_land.write_file(_land_dir + "/main.py",
+                                    str(out["code"]),
+                                    repo=str(scene_dir))
+        out["landed"] = _land
+        if (_land or {}).get("ok"):
+            print("  · finalCode 已落盘：" + str(_land.get("path"))
+                  + "（" + str(_land.get("bytes")) + " 字节）", flush=True)
+            _meta = {
+                "topic": _land_dir,
+                "question": str(question or "")[:300],
+                "rounds": int(out.get("rounds") or 0),
+                "verified": bool(out.get("verified")),
+                "why": str(out.get("why") or "")[:400],
+                "chat_rounds": len(out.get("chat_history") or []),
+                "landed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            _ce_land.write_file(_land_dir + "/_meta.json",
+                                json.dumps(_meta, ensure_ascii=False,
+                                           indent=1),
+                                repo=str(scene_dir))
+    except Exception as _e_land:
+        out["landed"] = {"ok": False,
+                         "why": f"{type(_e_land).__name__}: {_e_land}"[:200]}
+
+
 def _p2_retrieve(scene_id: str, question: str,
                  critique: str = "",
                  topic_id: str = "") -> list[dict[str, Any]]:
@@ -1128,7 +1281,8 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
                             max_rounds: int = 0,
                             timeout: float = 120.0,
                             topic_id: str = "",
-                            no_draft: bool = False) -> dict[str, Any]:
+                            no_draft: bool = False,
+                            run_key: str = "") -> dict[str, Any]:
     """原版 Phase2：照**冻结的 spec** 交一份 finalCode，并真跑通。
 
     依据 `submit_route.ts:24-58` + `sessions.ts:374-389`：Phase2 的唯一产物是
@@ -1172,6 +1326,13 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
     except Exception as e:
         out["why"] = f"执行器不可用：{type(e).__name__}: {e}"
         return out
+    # ★ 魔笛手化（2026-11-30）：学习子进程先恢复开关快照，联网组关没关
+    #   在本进程里才真实生效（enabled_entries → group_enabled 过滤）。
+    try:
+        import actions as _ac_p2
+        _ac_p2.restore_switches()
+    except Exception:
+        pass
     # 取材方式由 **spec 自己说了算**，不由场景/学科标签决定（2026-11-14 用户
     # 口径「不要把数学这一分类写死」）：spec 承诺取数就真取，承诺推导就真算。
     # 代码交没交对，判据只有一条 —— 与 finalText 的 intent-diff（助产士原版
@@ -1196,6 +1357,8 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
            "  · **取材按 spec 写的来**：spec 要查（库/文件/联网）就真去查；"
            "spec 要算（算式、推导、数值）就真用代码算。哪样都不做、直接把结论"
            "写成字面量，等于没实现；\n"
+           "  · **动网络/仓库的操作先验证再执行**（2026-11-25 实测：凭记忆写的 URL 是 404，clone 失败被 try 吞掉，程序\"跑通\"但什么都没发生）：引用 GitHub 仓库/URL 前，先用 fetch 或 gh_repo_info 确认它真实存在（404/找不到就换一个真仓库，**不许凭记忆写 URL**）；克隆仓库一律用 repo_clone 工具（有白名单与清晰报错），不要用 subprocess 跑 git；\n"
+           "  · **失败不许吞**：工具/子命令失败时把原始报错如实写进 RESULT（如 RESULT[\"errors\"]）——失败还装成功 = 假交付，critic 和机检都会按\"没做到\"处理；\n"
            "  · 每一项的结果放进 RESULT（键名用你取到/算出的那件事），"
            "最终答案放进 RESULT[\"overall\"]；\n"
            "  · spec 里写过的结论，代码要复算一遍再对照：一致就记 verified=True，"
@@ -1213,8 +1376,62 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
            "`RESULT = {...}`。没有入参、不依赖任何外部上下文 —— 别人单跑一次\n"
            "就该得到同样的 RESULT。会被这样验收：**零上下文单独跑一遍**。\n"
            "跑不通、跑完 RESULT 是空的、或 RESULT 的值全是从代码里抄的字面量，\n"
-           "都不算交了（那样它只是一段探查脚本，谁也用不了）。\n")
+           "都不算交了（那样它只是一段探查脚本，谁也用不了）。\n"
+           "\n【交付即落盘（2026-11-25 用户口径：工作台要看得见代码和产物）】\n"
+           "程序里要用 `write_file` 把成品真正写进工作区（路径自己定，例：\n"
+           "`<项目目录>/main.py`），再 `run` 它；产物（图片、动画帧、日志）也\n"
+           "写进同一个目录。**只在 RESULT 里放字符串 = 工作台上什么都没有**，\n"
+           "人打不开、跑不了、看不到预览。\n")
         + (("\n【spec 承诺了这些项】\n" + _dtxt + "\n") if _dtxt else ""))
+
+    # ---- 本机材料根必须写进提示（2026-11-18 实测）----
+    # 现场证据（S 场景 req_20261118T014716d590）：P2 连跑 3 轮，critic 每轮都判
+    # 「RESULT 全是 null」，评语一直在教「下一步：用 open('/root/mve/scene_data/S/
+    # repo/mve/curriculum_auto.py') 读」—— 学生从头到尾不知道材料根在哪。
+    # 机制：read_file 的相对路径**相对 scene_dir**（= /root/mve/scene_data/S），
+    # 而真实文件在 repo/mve/ 下；题面写的是 mve/curriculum_auto.py，照抄读
+    # 必然 FileNotFound，于是它改用 gh_read 去 GitHub 找「同一份」—— 那是远端
+    # 另一个东西，RESULT 自然全空。这里把「根在哪、题面路径怎么接」写进提示。
+    if scene_dir and os.path.isdir(str(scene_dir)):
+        _mat_rel = ""
+        try:
+            import verify_code_ref as _vcr_p2
+            _rr = str(_vcr_p2._repo_root(str(scene_id or "")))
+            if _rr and _rr.startswith(str(scene_dir)) and _rr != str(scene_dir):
+                _mat_rel = os.path.relpath(_rr, str(scene_dir))
+        except Exception:
+            _mat_rel = ""
+        if _mat_rel:
+            _base += (
+                "\n【本机材料 —— 必须真读，不许凭题面猜，也不许去网上找同一份】\n"
+                "  · 材料根（绝对路径）：" + os.path.join(str(scene_dir), _mat_rel) + "\n"
+                "  · read_file / list_files 的相对路径**相对 " + str(scene_dir) + "**，"
+                "所以题面里的 `" + _mat_rel + "/xxx.py` 要写成 "
+                "read_file(\"" + _mat_rel + "/xxx.py\")；\n"
+                "  · 不确定就先 list_files(\"" + _mat_rel + "\") 看目录，"
+                "再用 os.path.isfile 确认文件真的在，然后读；\n"
+                "  · **禁止**用 gh_read / gh_api / web_fetch 去找同一份文件："
+                "那是远端另一份，不算读到本机材料，RESULT 会因此被判空。\n")
+    # ---- 过程段（魔笛手化 2026-11-30）：确定性前置观察，零 token ----
+    # 同构 Lepton：探索（过程码）= 确定性环境交互；LLM 只在过程段产物之上
+    # 做差分收尾（改，不从零写）。回执只含环境事实（库结构/表行数/联网可用
+    # 性），不含任何真值答案 —— gold 不进学习。
+    try:
+        import preflight as _pf
+        _pf_obs = _pf.preflight_observations(
+            str(scene_id or ""), str(scene_dir or ""),
+            str(question or ""), spec)
+        if _pf_obs:
+            _pf_block = ("\n【过程段回执 —— 环境已做过的确定性观察（真实结果，"
+                         "可直接引用；数据仍要你的程序自己去取）】\n")
+            for _o in _pf_obs:
+                _pf_block += ("- [" + str(_o.get("tool") or "") + "]\n"
+                              + str(_o.get("text") or "")[:2400] + "\n")
+            _base += _pf_block
+            print("  · 过程段回执已注入（" + str(len(_pf_obs))
+                  + " 条确定性观察）", flush=True)
+    except Exception as _pf_e:
+        print("  · 过程段前置观察跳过：" + type(_pf_e).__name__, flush=True)
     _rounds = int(max_rounds or 0)
     if _rounds <= 0:
         try:
@@ -1258,6 +1475,21 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
         _prev_code = ""
     _best: dict[str, Any] | None = None
     for _r in range(1, _rounds + 1):
+        # 挂起点：phase2 一轮 = 一次写码 + 一次真跑 + 一次 critic，边界退出
+        # 只丢这一轮的草稿（它是"实现"，不是已闭合维度的证据）；重投会在
+        # 冻结的 spec 上重写，不会把 Phase1 的进度洗掉。
+        _rk2 = str(run_key or "").strip()
+        if _rk2:
+            try:
+                import learn_cancel as _lc2
+                if _lc2.is_cancelled(_rk2):
+                    out.update(paused=True, pause_stage="phase2 轮次之间",
+                               why="人工挂起于「phase2 轮次之间」"
+                                   "（Phase1 已冻结的 spec 与已闭合维度都在）")
+                    _lc2.note(_rk2, stage="phase2 轮次之间")
+                    return out
+            except Exception:
+                pass
         out["rounds"] = _r
         # ④ 重检索（原版 voyager.py:255-258）：查询串 = 题面 + 「这一轮缺什么」
         # （原版是 context + summarize_chatlog(events)，从 chat log 抽出
@@ -1345,9 +1577,22 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
             #   intent-diff 只在 submit 路由被调用，`submit/route.ts:63-80`）。
             #   但评语口径改一下：原版不要求"必须调数据源取数"——
             #   spec 要查就查、要算就算（:1145-1147 已有这条口径）。
-            _crit = ("上一轮没交出程序（" + out["why"] + "）。这一轮必须交一段 "
-                     "```python 程序：照 spec 写 —— spec 承诺取数就真去取数，"
-                     "承诺推导就算出来；结果放进 RESULT。")
+            #   ★ 2026-11-25（P2 交付格式适配）：评语带上它上一轮实际输出的
+            #   原文摘录（local_agent 提取失败时塞进 obs 的 raw_head）——
+            #   只说「没交程序」教不会思考模型，glm-5.3 实测 3 轮全静默。
+            _raw2 = ""
+            for _o2 in reversed(obs or []):
+                if isinstance(_o2, dict) and str(_o2.get("raw_head") or "").strip():
+                    _raw2 = str(_o2.get("raw_head"))
+                    break
+            _crit = ("上一轮没交出程序（" + out["why"] + "）。"
+                     + (("它上一轮实际输出的是这段叙述（截前 400 字）——\n"
+                         + _raw2[:400] + "\n——这是文字不是程序，一律判不交。\n")
+                        if _raw2 else "")
+                     + "这一轮必须输出**且只输出一个** ```python 围栏代码块："
+                       "块内是照 spec 写的完整可执行 Python 程序"
+                       "（末尾 RESULT = {...}），围栏外一个字都不要写；"
+                       "spec 承诺取数就真去取数，承诺推导就算出来，结果放进 RESULT。")
             continue
         # 没有外部材料时，「有没有数据源调用」不是交付判据 —— 它的产出是
         # 算出来的。有材料时也不在这里判：判"做没做到 spec"的是 intent-diff，
@@ -1565,20 +1810,44 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
             #   现在：只记事实 + 回灌评语，这一轮照样提交。
             out["exec_note"] = ("零上下文单跑没过（已记，供下一轮修）："
                                 + str(_auto_why)[:200])
-        # ── ③′ 执行门：交付物必须是**被执行过的那份代码** ──
-        # 用户口径（2026-11-13 14:25）：Phase2 的执行环境同构原版 Voyager ——
-        # 每段代码都能跑、可修正可跑。执行器只跑 out["code"]（solve 内部的
-        # _run_restricted），RESULT 只是它跑完留下的数据。所以「能不能跑」不必
-        # 二次冒烟：写在本体里的函数必然跑过，写在 RESULT 字符串里的从没跑过。
-        #   ① 本体有函数 + 顶层有调用 → 真跑过，放行
-        #   ② 本体有函数 + 无调用     → 死代码，没验证过，拦
-        #   ③ 函数只在 RESULT 字符串   → 从没执行过，拦（要求搬进本体）
-        #   ④ 都没有                   → 本题不产出工具，不干预（交 critic）
+        # ── ③′ 执行门：产物必须**在沙箱里真跑一遍、零异常** ──
+        # 2026-11-26 用户口径：「把 smoke 从『body 可装载』升级成『真执行』，
+        # 产物在沙箱真跑一遍、零异常才允许 submitted」。
+        # 旧实现只做**静态扫描**（本体里有 def + 顶层有一处调用 → ok=True），
+        # 于是 `TypeError: json.loads(dict)` 这种一跑就崩的交付物也拿到
+        # `smoke={ok:true, stage:"body"}`（req_20261126T1754102ca7 实录：
+        # 账面 ok=True；同一份代码在真实执行域复跑是 ok=False、第 21 行
+        # TypeError）。判据改为只认第 ① 步那个执行域的回执，不新增第三条。
         import re as _re2
         _body_defs = _re2.findall(r"(?m)^def\s+([A-Za-z_]\w*)\s*\(", out["code"])
         _dkey, _dcode = _extract_delivered_program(out["result"])
         _sm: dict[str, Any] = {}
-        if _body_defs:
+        _run = _chk if isinstance(_chk, dict) else {}
+        _calls = list(_run.get("calls") or [])
+        # 本次真跑到底把哪些成品写进了工作区（证据，不是判据）
+        _wrote = [str(c.get("arg") or "")[:120] for c in _calls
+                  if str(c.get("fn") or "") == "write_file"]
+        if _run:
+            _run_ok = bool(_run.get("ok"))
+            _has_res = bool(_run.get("RESULT"))
+            _first = next((str(c.get("fn")) for c in _calls
+                           if str(c.get("fn") or "")), "")
+            _sm = {"ok": bool(_run_ok and _has_res),
+                   "stage": "run" if _run_ok else "run_error",
+                   "ran": _first, "calls": len(_calls),
+                   "result_keys": (len(_run.get("RESULT"))
+                                   if isinstance(_run.get("RESULT"), dict) else 0),
+                   "wrote": _wrote[:20]}
+            if not _run_ok:
+                _sm["why"] = ("真跑抛异常（沙箱回执 ok=false）："
+                              + str(_run.get("error") or "")[:300])
+            elif not _has_res:
+                _sm["why"] = ("真跑零异常，但 RESULT 是空的 —— 这段程序"
+                              "跑完什么都没交出来。")
+            out["smoke"] = dict(_sm, key="<body>", chars=len(out["code"]))
+        elif _body_defs:
+            # 执行器自身故障（没拿到回执）时退回静态判据 —— 不让调试器抖动
+            # 把每一轮都判成没跑过。
             _called: list[str] = []
             for _line in out["code"].splitlines():
                 _s = _line.strip()
@@ -1592,7 +1861,8 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
                     if _re2.search(r"\b" + _re2.escape(_fn) + r"\s*\(", _s):
                         _called.append(_fn)
             if _called:
-                _sm = {"ok": True, "stage": "body", "ran": _called[0]}
+                _sm = {"ok": True, "stage": "body_static",
+                       "ran": _called[0], "wrote": _wrote[:20]}
             else:
                 _sm = {"ok": False, "stage": "dead_code",
                        "why": ("代码本体里定义了函数（"
@@ -1614,23 +1884,25 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
                   + str(_sm.get("why") or "")[:160], flush=True)
             out["history"].append({"round": _r, "stage": "smoke",
                                    "why": str(_sm.get("why") or "")[:200]})
-            _crit = ("执行门没过：" + str(_sm.get("why") or "")
-                     + "\n把要交付的函数写进**代码本体**（不是 RESULT 里的字符串），"
-                       "在文件末尾真调一次 —— 执行器只跑本体，跑过才算数。"
-                       "返回值放进 RESULT（执行域里没有 print）。")
-            # ★ 不再 continue（同构助产士原版 submit 路由）：
-            #   这道门问的是「交付的代码有没有在本体里被真跑过」= **入库**判据
-            #   （能不能当技能用），原版 Phase2 提交时没有这道闸
-            #   （`submit/route.ts:24-26` 只收 finalCode 文本）。MVE 的入库门
-            #   （`save_final_code_skill` 的 `skill_debug.verdict`）会再判一次。
-            #   同一件事判两遍、且提前判的那遍会把「这一轮不算交」→
-            #   intent-diff 拿不到 code → 判官没被问过 → 空转。
-            #   现在：只记事实 + 回灌评语，这一轮照样提交。
-            out["exec_note"] = ("执行门没过（已记，供下一轮修）："
+            out["exec_note"] = ("执行门没过（本轮不算提交）："
                                 + str(_sm.get("why") or "")[:200])
+            # ★ 2026-11-26 改为**真拦**：这一轮不算交，下一轮带着回执里的
+            #   错误重写。旧注释担心的「intent-diff 拿不到 code → 空转」不
+            #   成立：拿不到的只是**这一轮**的 code；真正会空转的是「把一跑
+            #   就崩的程序交上去，让 Phase3 拿它跟 spec 对账」。
+            out.setdefault("blocked_rounds", []).append(_r)
+            _crit = ("执行门没过（程序在沙箱里真跑了一遍）："
+                     + str(_sm.get("why") or "")
+                     + "\n改法：先让这段程序**零上下文**跑通 —— 报错行就在"
+                       "上面，按栈修；跑通后把产出装进 RESULT，再用 write_file "
+                       "把成品真正写进工作区。")
+            _prev_code = out["code"]
+            continue
         if _sm.get("ok"):
-            print(f"  · Phase2 第 {_r} 轮：执行门通过（"
-                  + str(_sm.get("ran") or "") + " 在本体里被真跑过）", flush=True)
+            out["run_gate"] = True
+            print(f"  · Phase2 第 {_r} 轮：执行门通过（沙箱真跑零异常"
+                  + ("，写出 " + str(len(_wrote)) + " 个文件" if _wrote else "")
+                  + "）", flush=True)
 
         # ── ③ critic：判「任务做到没有」+ 说清「下一步怎么补」──
         # 原版 critic.py:117-141，输入是环境末态（这一轮的观测 + RESULT），
@@ -1657,11 +1929,49 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
               flush=True)
         if _c.get("success"):
             out["verified"] = True
+            # 上一轮「RESULT 空 / 没跑通」的 why 到这里已作废：本轮 sandbox 真跑
+            # 零异常且 critic 判做到了。不清掉会出现 verified=True 与
+            # why="什么都没交" 并存的矛盾账面（2026-11-26 实录）。
+            out["why"] = ""
+            _p2_chat_finish(scene_id=scene_id, topic_id=str(topic_id or ""),
+                            question=question, out=out)
+            # ★ 2026-11-25 修缺：成功路径也必须落盘（原落盘块在循环之后的
+            #   失败收尾里，成功提前 return 把它整个跳过 —— 16:44 这轮
+            #   critic 判「做到了」后 dev 工作台依旧空目录的根因）。
+            _land_final_code(out, topic_id=topic_id, scene_dir=scene_dir,
+                             question=question)
             return out
         # 跑得通、但没做到 spec —— 记下这份"可提交"的最新版
+        # ★ 2026-11-26：把这一轮**自己的** smoke / run_gate 一起存进 _best。
+        #   否则收尾 out.update(_best) 只回填 code，smoke 留在最后一轮（可能
+        #   被门拦成 ok=false）→ 账面「submitted=true + smoke=false」自相矛盾。
         _best = {"code": out["code"], "rows": out["rows"],
-                 "result": out["result"], "obs": out["obs"]}
+                 "result": out["result"], "obs": out["obs"],
+                 "smoke": dict(out.get("smoke") or {}),
+                 "run_gate": bool(out.get("run_gate"))}
         _crit = str(_c.get("critique") or "")
+        # ★ agent 以「学生」身份就这一轮的真实缺口问一句（原版 chat 位置）。
+        #   只在「没做到」时问 —— 做到了就直接返回，学生这时不会去聊天。
+        _chat = _p2_chat_ask(scene_id=scene_id, topic_id=str(topic_id or ""),
+                             question=question, spec=spec, code=out["code"],
+                             obs=list(obs or []), result=out["result"],
+                             critique=_crit, round_i=_r, llm=llm)
+        if _chat:
+            out["chat"] = _chat
+            # ★ 原版同构（chat/route.ts:79-87 + ExerciseClient:1800-1811）：
+            #   response 进学生的眼睛，不进状态机。MVE 的「学生」是下一轮
+            #   作答的 agent，「眼睛」= 下一轮 human message 的 critique 通道
+            #   （原版 action.py:200-205 Critique: 段同位）。判官/critic 照旧
+            #   不消费 chat —— 只有学生自己看见，自己折进下一次写码。
+            _chat_resp = str(_chat.get("response_full") or "")
+            out.setdefault("chat_history", []).append(
+                {"round": _r, "mode": _chat.get("mode"),
+                 "r_site": _chat.get("r_site"), "ask": _chat.get("ask"),
+                 "delivered": bool(_chat_resp)})
+            if _chat_resp:
+                _crit = (_crit
+                         + "\n\n【chat 回应 · 对照你冻结的 spec 重看承诺】\n"
+                         + _chat_resp)
     # 到上限仍未做到：以最后那份跑得通的程序"提交"（原版提交不受过关限制）
     if _best:
         out.update(_best)
@@ -1672,6 +1982,13 @@ async def phase2_final_code(scene_id: str, question: str, spec_text: str,
                       + "｜程序本身跑得通，已按现状提交，交 Phase3 逐条解释")
     else:
         out["verified"] = False
+        out["run_gate"] = False
+        out["why"] = (f"{out['rounds']} 轮都没能让产物在沙箱里零异常跑完 —— "
+                      "按 P2 执行门判为**未提交**（没有可交的程序）")
+    _p2_chat_finish(scene_id=scene_id, topic_id=str(topic_id or ""),
+                    question=question, out=out)
+    _land_final_code(out, topic_id=topic_id, scene_dir=scene_dir,
+                     question=question)
     return out
 
 
@@ -2017,15 +2334,25 @@ def _intent_diff_call(messages: list[dict[str, str]]) -> str:
       · glm-4.6：同样输入返回 `{"divergences": []}`（正确）。
     原版称 intent-diff 是 highest-value prompt —— 这类判定不能省模型钱。
     """
-    model = os.getenv("MVE_ID_MODEL", "") or "glm-4.6"
+    model = os.getenv("MVE_ID_MODEL", "") or "glm-4.5-flash"
     # ★ 2026-11-17：6000 不够 —— 思考段与正文共用额度，spec 全文 + 大代码
     # 输入下输出被截断/退化（gate_raw.log 铁证：退化成 "missing missing"），
     # 解析必然失败 → Phase2「未过」+ Phase3 跳过。给足 16000（同 gate
     # 2026-11-11 教训：这类调用要「关思考或给足额度」，判官保留思考就给足）。
     kw: dict[str, Any] = {"temperature": 0, "model": model,
                           "max_tokens": 16000, "timeout": 240.0}
-    if os.getenv("MVE_ID_THINKING", "1") not in ("0", "false", "no"):
+    # ★ 2026-11-30 魔笛手化：数学化硬判据（_math_io_check）先行后，到这里
+    #   只剩语义复核 —— 用户拍板「复核不用思考模型」，默认关思考（glm-5.3
+    #   系走 enabled+effort=low 的等价路径）。MVE_ID_THINKING=1 可开回。
+    if os.getenv("MVE_ID_THINKING", "0") not in ("0", "false", "no"):
         kw["thinking"] = {"type": "enabled"}
+        # ★ 2026-11-25：glm-5.3 全量思考 3 万+字符吃光 16000 配额 →
+        #   content "{" → 解析不出 divergences → Phase3 永远跳过
+        #   （19:35-19:52 gate_raw.log 六连实证）。effort=low 实测
+        #   reasoning_tokens≈0、content 正常 ——「不深思」的官方迁移路径。
+        #   判定质量由 few-shot + temperature=0 兜底。
+        if model.startswith("glm-5.3"):
+            kw["reasoning_effort"] = "low"
     try:
         from llm_client import chat as _chat
     except Exception:
@@ -2045,7 +2372,7 @@ def _alignment_call(messages: list[dict[str, str]]) -> str:
     注释）。alignment 判的是"这段回答有没有正面回应"，同属判定 —— 不能降到 flash。
     打勾活按 `llm_client.chat` 的注释关思考。
     """
-    model = os.getenv("MVE_ID_MODEL", "") or "glm-4.6"
+    model = os.getenv("MVE_ID_MODEL", "") or "glm-4.5-flash"
     kw: dict[str, Any] = {"temperature": 0, "model": model,
                           "max_tokens": 2000, "timeout": 180.0}
     # 打勾活**默认关思考**（与 gate 同一条，MVE_GATE_THINKING=1 可开）。
@@ -2102,10 +2429,13 @@ def _post_hoc(d: dict[str, Any], response: str, *,
                            "reason": "", "origin": "failed"}
     _raw = str(response or "").strip()
     if not _raw:
-        out.update(alignment="diverged", reason="没有作答（空回答）",
-                   origin="llm")
-        out["final_classification"] = str(
-            d.get("initial_classification") or "drift")
+        # ★ 2026-11-19：没作答 = **没判过**，不是"他否认了"。
+        #   以前这里硬写 alignment="diverged" 且 origin="llm"（假装判过）：
+        #   执行器报错 / 作答超时 / 交白卷时，drift 就被洗成"初判站不住"，
+        #   连修订都不用做 —— 沉默变成了最省事的否认。如实标 origin="empty"，
+        #   alignment 留空，由 counts.unjudged 单列（口径见 :3020 的注释）。
+        out.update(alignment=None, origin="empty",
+                   reason="没有作答（空回答）：不判 alignment")
         return out
     user = (
         "【说明里的原话】\n" + str(d.get("evidence_from_spec") or "")[:600] + "\n\n"
@@ -2172,6 +2502,85 @@ def _student_words(spec_text: str, limit: int = 8000) -> str:
     return (text or str(spec_text or "").strip())[:limit]
 
 
+def _math_io_check(spec_text: str, final_code: str,
+                   run_result: Any) -> list[dict[str, Any]]:
+    """魔笛手化无损检查（2026-11-30）：spec 结构化承诺 vs 实跑结果，确定性比对。
+
+    同构压缩的无损校验：解压（实跑）产物逐位对照承诺（spec 的结构化字段）。
+    只核**硬判据** —— 不依赖语义就能判定的项，每条命中 = bug 类分歧，直接
+    打回回炉（零 token，不经 LLM）：
+      ① 真跑结果存在且 RESULT 非空、overall 非空（空交付 = bug）
+      ② spec【输入承诺】涉及的表在 finalCode 里真的被引用（绕库 = bug）
+      ③ spec【输出承诺】的形状（列数/单行多行）能从 RESULT 读出且不匹配 = bug
+    全部通过 ≠ 语义对 —— 剩余分歧（revision/drift 类）留给 LLM 复核（不思考档）。
+    """
+    def _div(q, just, ev_s, ev_c, did):
+        return {"divergence_id": did[:60],
+                "initial_classification": "bug",
+                "initial_confidence": "high",
+                "predicted_justification": just[:600],
+                "student_facing_question": q[:600],
+                "evidence_from_spec": ev_s[:600],
+                "evidence_from_code": ev_c[:600],
+                "student_response": None, "alignment": None,
+                "final_classification": None,
+                "final_classification_reason": None, "responded_at": None}
+
+    issues: list[dict[str, Any]] = []
+    rr = run_result if isinstance(run_result, dict) else None
+    if not rr:
+        issues.append(_div(
+            "程序没有交出真实跑出来的 RESULT——你实际执行了代码吗？",
+            "实跑结果缺失（run_result 为空），spec 的执行承诺没有兑现证据",
+            "【执行承诺】取数、计算过程全部留痕进 RESULT", "（无实跑结果）",
+            "math_no_result"))
+        return issues
+    _has_val = any(v not in (None, "", [], {}) for v in rr.values())
+    if not _has_val:
+        issues.append(_div(
+            "RESULT 里没有任何实际值——空交付。库里的数你真的取到了吗？",
+            "RESULT 全部键值为空，等于没有产出（跑通≠做出）",
+            "【执行承诺】RESULT[\"overall\"] 放最终答案", json.dumps(rr, ensure_ascii=False)[:400],
+            "math_empty_result"))
+    overall = rr.get("overall")
+    if overall is None or (isinstance(overall, str) and not overall.strip()):
+        issues.append(_div(
+            "RESULT[\"overall\"] 缺失或为空——最终答案放在哪了？",
+            "spec 执行承诺要求 overall 放最终答案，实跑结果里没有",
+            "【执行承诺】RESULT[\"overall\"] 放最终答案",
+            "overall=" + repr(overall)[:200], "math_no_overall"))
+    # ② 表承诺 vs 代码引用
+    for m in re.finditer(r"涉及的表：([A-Za-z_][\w、，,\s]*?)（", spec_text):
+        for n in [x.strip() for x in re.split(r"[、，,]", m.group(1)) if x.strip()]:
+            if re.fullmatch(r"\w+", n) and not re.search(r"\b" + re.escape(n) + r"\b", final_code):
+                issues.append(_div(
+                    "spec 承诺从表 " + n + " 取数，但你的程序里没有引用它——"
+                    "数据是从哪来的？",
+                    "输入承诺的表 " + n + " 在 finalCode 中零引用（绕库/凭记忆作答嫌疑）",
+                    "涉及的表：" + n, "代码中无 " + n, "math_table_" + n[:30]))
+    # ③ 形状承诺 vs overall 形状
+    m = re.search(r"最终答案形状 = (\d+) 列的(单行|多行)", spec_text)
+    if m and isinstance(overall, (list, tuple)) and overall:
+        want_n = int(m.group(1))
+        want_single = (m.group(2) == "单行")
+        rows = overall if isinstance(overall[0], (list, tuple)) else [overall]
+        if want_single and len(rows) != 1:
+            issues.append(_div(
+                "spec 承诺单行结果，你的程序交出了 " + str(len(rows)) + " 行——"
+                "按什么收敛到一条？",
+                "输出承诺单行 vs 实跑 " + str(len(rows)) + " 行",
+                "最终答案形状 = " + m.group(1) + " 列的单行结果",
+                "overall 行数=" + str(len(rows)), "math_rows"))
+        if rows and isinstance(rows[0], (list, tuple)) and len(rows[0]) != want_n:
+            issues.append(_div(
+                "spec 承诺 " + str(want_n) + " 列，你的结果每行是 "
+                + str(len(rows[0])) + " 个字段——列数对不上",
+                "输出承诺列数 " + str(want_n) + " vs 实跑 " + str(len(rows[0])),
+                "最终答案形状 = " + m.group(1) + " 列",
+                "overall 首行字段数=" + str(len(rows[0])), "math_cols"))
+    return issues
+
+
 async def intent_diff(scene_id: str, question: str, spec_text: str,
                       final_code: str, *, level: str = "",
                       expected: list[str] | None = None,
@@ -2229,6 +2638,16 @@ async def intent_diff(scene_id: str, question: str, spec_text: str,
         + "【学生的 finalCode】\n\"\"\"\n" + code[:100000] + "\n\"\"\"\n\n"
         + _result_block
         + "逐条分类分歧。按 schema 只输出 JSON。")
+    # ---- 数学化无损检查（魔笛手化 2026-11-30）：硬判据先行，零 token ----
+    # 同构压缩：先确定性逐位比对，失真（bug 类）直接打回回炉，不烧 LLM；
+    # 无损（硬判据全过）才进 LLM 语义复核（默认不思考档）—— revision 类
+    # 合法换法的盲区由复核兜底（原版 intent-diff.ts 口径）。
+    _math_divs = _math_io_check(spec, code, run_result)
+    if _math_divs:
+        out.update(divergences=_math_divs[:max(1, int(max_items))],
+                   origin="math",
+                   reason="确定性比对命中硬判据（bug 类直接打回，零 token）")
+        return out
     call = llm or _intent_diff_call
     last = ""
     for _ in range(3):
@@ -2453,6 +2872,12 @@ def _judge_alignment(d: dict[str, Any], response: str, *,
                 "final_classification": _ph.get("final_classification"),
                 "reason": str(_ph.get("reason") or "")[:300],
                 "origin": "post_hoc", "questions": []}
+    if not str(response or "").strip():
+        # 空回答没有可判的东西：既不是 aligned 也不是 diverged，
+        # 直接记 unjudged，也不再去烧一次 gate（2026-11-19）。
+        return {"alignment": None, "final_classification": None,
+                "reason": str(_ph.get("reason") or "没有作答（空回答）")[:300],
+                "origin": "empty", "questions": []}
     out: dict[str, Any] = {"alignment": None, "final_classification": None,
                            "reason": str(_ph.get("reason") or "")[:200],
                            "origin": "gate_fallback", "questions": []}
@@ -2477,9 +2902,17 @@ def _judge_alignment(d: dict[str, Any], response: str, *,
                questions=list(g.get("questions") or [])[:2])
     if str(g.get("origin") or "") != "llm":
         return out
-    # gate 的"回应了"映射成 aligned（兜底语义），finalClassification 沿用初判
-    out["alignment"] = ("aligned" if (g.get("passed")
-                                      and str(response or "").strip())
+    # gate 的"回应了"映射成 aligned（兜底语义），finalClassification 沿用初判。
+    # ★ 2026-11-19：**空回复不能判 diverged**。学生答不上来（执行器报错、
+    #   作答超时、交白卷）时 response 为空，原式会落到 diverged —— 那等于把
+    #   "沉默"记成"他否认并给出依据，初判站不住"，drift 被洗掉、也不必修订。
+    #   没答过就是没判过，给 None（counts.unjudged 会如实单列）。
+    _resp_txt = str(response or "").strip()
+    if not _resp_txt:
+        out["alignment"] = None
+        out["final_classification"] = None
+        return out
+    out["alignment"] = ("aligned" if g.get("passed")
                         else ("partial" if (g.get("addressed") or [])
                               else "diverged"))
     out["final_classification"] = str(d.get("initial_classification") or "drift")
@@ -2687,6 +3120,31 @@ def _result_keys(obs: list[dict[str, Any]]) -> set[str]:
     return set()
 
 
+def _p3_counts(divs: list[dict[str, Any]],
+               out: dict[str, Any]) -> dict[str, int]:
+    """Phase3 的分类/对齐计数（**增量落盘与终态共用一套口径**）。
+
+    为什么要抽出来（2026-11-19）：Phase3 只在最后落一次盘时，答到一半超时
+    就一条也留不下；改成逐条增量落盘后，中途的 counts 必须与终态同口径，
+    否则盘上的 total/aligned 和 divergences 会互相矛盾。
+    """
+    return {
+        "total": len(divs),
+        "drift": sum(1 for d in divs
+                     if d.get("initial_classification") == "drift"),
+        "revision": sum(1 for d in divs
+                        if d.get("initial_classification") == "revision"),
+        "bug": sum(1 for d in divs
+                   if d.get("initial_classification") == "bug"),
+        "aligned": len(out.get("aligned") or []),
+        "partial": len(out.get("partial") or []),
+        "diverged": len(out.get("diverged") or []),
+        # 判官给不出结论的那几条（解析失败/调用失败）——如实单列，
+        # 不混进 diverged（没判过 ≠ 判成偏了）。
+        "unjudged": sum(1 for d in divs if d.get("alignment") is None),
+    }
+
+
 async def phase3_intent_diff_review(scene_id: str, question: str,
                                     spec_text: str, final_code: str, *,
                                     level: str = "", db_path: str = "",
@@ -2696,6 +3154,8 @@ async def phase3_intent_diff_review(scene_id: str, question: str,
                                     topic_id: str = "",
                                     req_id: str = "",
                                     milestone_name: str = "",
+                                    phase2_run: int = 0,
+                                    phase2_submitted_at: str = "",
                                     pre_divergences: list[dict[str, Any]]
                                     | None = None,
                                     ) -> dict[str, Any]:
@@ -2713,7 +3173,13 @@ async def phase3_intent_diff_review(scene_id: str, question: str,
         "divergences": [], "checked": [], "aligned": [], "partial": [],
         "diverged": [], "skipped": [], "started_at": "", "completed_at": "",
         "revision_choice": None, "revised_code": "", "revised_at": "",
-        "counts": {},
+        "counts": {}, "timed_out": False, "answered": 0,
+        # 这份对账**对的是哪一次 Phase2 提交**（2026-11-19 超时事故）：
+        # Phase2 重跑会覆盖 open_items，而 Phase3 是另一个协程写的 —— 没有
+        # 这对标识，账上会出现「本轮三条批评 + 上一轮两条问答」的混搭，
+        # 读账的人（含面板）会把旧问答当成本轮回应。
+        "phase2_run": int(phase2_run or 0),
+        "phase2_submitted_at": str(phase2_submitted_at or ""),
     }
     spec = _student_words(str(spec_text or ""))
     code = str(final_code or "")
@@ -2736,6 +3202,13 @@ async def phase3_intent_diff_review(scene_id: str, question: str,
         return out
     divs = [d for d in (_idf.get("divergences") or []) if isinstance(d, dict)]
     out["divergences"] = divs
+    # ★ 2026-11-19：**先落一次本轮的分歧清单**，再逐条作答。
+    #   以前只在全流程结束时落一次盘，于是超时/异常时 req 文件里的 phase3
+    #   还是上一轮的旧账 —— 实测（19:29 那轮）：phase2 已是三条新批评，
+    #   phase3 还挂着 19:08-19:09 的两条旧问答，`tool_path_changed` 新旧同名，
+    #   读账的人根本看不出这批批评**一条都没问过**。
+    out["counts"] = _p3_counts(divs, out)
+    _save_phase3(scene_id, question, out)
     if not divs:
         out["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         out["revision_choice"] = "skipped"
@@ -2796,6 +3269,14 @@ async def phase3_intent_diff_review(scene_id: str, question: str,
                     })
             except Exception:
                 pass
+        # ★ 每答完一条就落一次盘（2026-11-19）。以前是"全部答完 + 修订完
+        #   才落一次"，而外层 Phase3 有总时限：答到第 2 条超时，前面答过的
+        #   全丢，账上一条都不留。增量落盘后超时也能续 —— 下次进来时
+        #   上面那段幂等（student_response 已有 + alignment 已有）会 reused。
+        out["answered"] = sum(
+            1 for _d in divs if str(_d.get("student_response") or "").strip())
+        out["counts"] = _p3_counts(divs, out)
+        _save_phase3(scene_id, question, out)
     out["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     _choice, _rev_code, _rev_note = await _final_revision(
         scene_id, question, code, divs, db_path=db_path, scene_dir=scene_dir,
@@ -2846,20 +3327,9 @@ async def phase3_intent_diff_review(scene_id: str, question: str,
                   + str(_sk2 or ""), flush=True)
         except Exception as _ske2:
             out["skill_error"] = f"{type(_ske2).__name__}: {_ske2}"
-    out["counts"] = {
-        "total": len(divs),
-        "drift": sum(1 for d in divs
-                     if d.get("initial_classification") == "drift"),
-        "revision": sum(1 for d in divs
-                        if d.get("initial_classification") == "revision"),
-        "bug": sum(1 for d in divs
-                   if d.get("initial_classification") == "bug"),
-        "aligned": len(out["aligned"]), "partial": len(out["partial"]),
-        "diverged": len(out["diverged"]),
-        # 判官给不出结论的那几条（解析失败/调用失败）——如实单列，
-        # 不混进 diverged（没判过 ≠ 判成偏了）。
-        "unjudged": sum(1 for d in divs if d.get("alignment") is None),
-    }
+    out["answered"] = sum(
+        1 for _d in divs if str(_d.get("student_response") or "").strip())
+    out["counts"] = _p3_counts(divs, out)
     _save_phase3(scene_id, question, out)
     return out
 
@@ -3035,41 +3505,10 @@ def attach_phase_nodes(scene_id: str, req_id: str, question: str, *,
         g.save()
     except Exception:
         return out_ids
-    # 技能沉淀的位置同时也是「这一关的这道题做完了」的证据：把 exercise 节点
-    # 挂到它所属的 topic（关）下面，规划层据此算完成度（graph_curriculum）。
-    # 过关记 verified（计入完成度）；没过关也记，但 status=unverified，
-    # 只表示「试过」，不推进进度。
-    try:
-        import graph_curriculum as _gc
-        _eid, _mid = "", ""
-        _m = _gc.EID_RE.search(q)
-        if _m:
-            _eid = _m.group(1)
-        if not _eid:
-            # 没有 exercise_id 的场景（P：题由模型按单元现场出）。位置不由
-            # 题面指定，先用自由学的精确账（提题时记的 题→单元，中文题面
-            # 与英文目录词面不重合，locate 的词面打分够不到 0.45），再退
-            # 回内容认：题面跟哪个单元最贴，这次学习就落在那儿。
-            try:
-                import hashlib
-                import graph_books as _gb
-                _mid = str(_gb.unit_of_proposed(sid, q) or "")
-                if not _mid:
-                    _c = (_gb.locate(sid, q).get("candidates") or [])
-                    if _c and float(_c[0].get("score") or 0) >= 0.45:
-                        _mid = str(_c[0]["unit"])
-                if _mid:
-                    _bid, _i = _gb.parse_unit_key(_mid)
-                    _tag = hashlib.md5(str(q).encode("utf-8")).hexdigest()[:8]
-                    _eid = f"gen:{sid}:{_bid}:{_i}:{_tag}"
-            except Exception:
-                _eid = ""
-        if _eid:
-            _gc.record_solved(sid, _eid, module_id=_mid, req_id=rid,
-                              verified=_verified,
-                              problem=q)
-    except Exception:
-        pass
+    # 2026-11-18：书单单元回写（exercise → topic 关，graph_curriculum.record_solved）
+    # 已删。材料入口只剩背包，没有「关/单元」这种预设进度单位；一次学习做成
+    # 什么，记在会话背包里（curriculum_auto.recall_session，一格一 session），
+    # 掌握度由消费侧算，学习侧不再自己挂关卡。
     return out_ids
 
 
@@ -3139,6 +3578,26 @@ def render_session_text(events: list[dict], *, limit: int = 6000) -> str:
     return text
 
 
+def _code_env_block(scene: str, question: str) -> str:
+    """代码仓库场景的 Phase1 材料：与骨架侧**同源**（code_env.env_block）。
+
+    骨架侧已经在 maieutic_scaffold.scene_sources 的 ⓪'' 喂了这一份，学生侧
+    不喂就会出现「骨架问第几行、学生说我没法读文件」的错位（2026-11-25 实测）。
+    喂的是**只读原文**：学生仍然只交承诺，不解锁执行（原版 Phase1 契约不变）。
+    """
+    try:
+        import scene_profile as _spc
+        if _spc.profile(str(scene or "")).get("kind") != _spc.CODE:
+            return ""
+        import code_env as _ce
+        # 学生侧 only 工具面：不给文件原文（用户口径「材料只是让学生清楚
+        # 有什么工具」），文件树保留（知道有哪些对象可操作）。
+        return str(_ce.env_block(str(scene or ""), str(question or ""),
+                                 with_content=False) or "")
+    except Exception:
+        return ""
+
+
 def _env_obs_block(db_path: str) -> str:
     """环境实查块（学习侧判官共用）：库里没有的费率/口径不许假设。
 
@@ -3151,6 +3610,17 @@ def _env_obs_block(db_path: str) -> str:
     try:
         if not str(db_path or "").strip():
             return ""
+        # 场景 G（GTA 自动驾驶，2026-11-21）：数据源不是 SQL 库 ——
+        # scene.duckdb 是空库，db_observation 查出来为空 → Phase1 的
+        # 【数据源的真实结构】为空 → critic 拿 SQL 口径逼学生交「表名/列名」
+        # 五轮死循环（req_20261121T0437220abf 实测）。G 的环境结构 =
+        # 游戏 obs 字段 + mcp_gta_* 工具签名，同构 db_observation 的位置。
+        if "/scene_data/G/" in str(db_path).replace("\\", "/"):
+            try:
+                import gta_env
+                return str(gta_env.env_block() or "")
+            except Exception:
+                pass
         from curriculum_auto import db_observation as _dbobs
         obs = str(_dbobs(db_path) or "")
         if not obs:
@@ -3182,6 +3652,8 @@ async def start_learning(
     req_id: str = "",
     fresh: bool = False,
     new_req: bool = False,
+    session: str = "",
+    run_key: str = "",
 ) -> dict[str, Any]:
     """启动一轮学习（同构 learn() 单圈）。返回全量过程记录，失败如实带 why。
 
@@ -3189,7 +3661,36 @@ async def start_learning(
     否则 stdio 子进程的 transport 会在解释器退出、loop 关闭后才 __del__，
     实测在 scene_learn 里刷一条 `RuntimeError: Event loop is closed` 噪声
     （子进程能靠 stdin EOF 兜底退出，但不干净）。
+
+    `session`（2026-11-25 用户「它随着启动/停止学习循环存活」）：本轮学习的
+    会话 id。进来登记到 code_env，学生 phase2 里起的服务都挂在这个会话名下；
+    **出去时（正常/异常都算）`serve_stop_session` 收光** —— 服务活一轮学习，
+    不活到下一轮。空串 = 不登记（旧入口行为不变）。
+
+    `run_key`（2026-11-25 用户「学习跑到一半点停」）：挂起登记的键。一次
+    投放一个 req_id —— 面板点停按它置位，学习循环在轮次/维度边界自查后
+    落盘退出（协作式，不杀线程：断点就是已闭合维度，见 learn_cancel.py）。
+    空串时退回 req_id；都没有就不登记（旧入口行为不变）。
     """
+    _rk = str(run_key or req_id or "").strip()
+    if _rk:
+        try:
+            import learn_cancel as _lc0
+            _lc0.begin(_rk, scene=str(scene_id or ""),
+                       question=str(question or ""))
+        except Exception:
+            pass
+    _ce = None
+    _tok = None
+    sid = str(session or "").strip()
+    if sid:
+        try:
+            import code_env as _ce_mod
+            _ce = _ce_mod
+            _tok = _ce.set_session(sid)
+        except Exception:
+            _ce = None
+            _tok = None
     try:
         return await _start_learning_impl(
             question, scene_id, llm=llm, db_path=db_path,
@@ -3197,8 +3698,22 @@ async def start_learning(
             judge=judge, context=context, import_id=import_id,
             preset_dimension=preset_dimension,
             milestone_retry=milestone_retry, req_id=req_id, fresh=fresh,
-            new_req=new_req)
+            new_req=new_req, run_key=_rk)
     finally:
+        # 挂起位在这里清：跑完 / 异常 / 挂起都走这条路。不清的话，同一 req
+        # 续学时一进来就又被判取消（learn_cancel.begin 里也会清，双保险）。
+        if _rk:
+            try:
+                import learn_cancel as _lc1
+                _lc1.finish(_rk)
+            except Exception:
+                pass
+        if _ce is not None and sid:
+            try:
+                _ce.serve_stop_session(sid)
+            except Exception:
+                pass
+            _ce.reset_session(_tok)
         if use_mcp:
             try:
                 import mcp_gateway
@@ -3224,6 +3739,7 @@ async def _start_learning_impl(
     req_id: str = "",
     fresh: bool = False,
     new_req: bool = False,
+    run_key: str = "",
 ) -> dict[str, Any]:
     """启动一轮学习（同构 learn() 单圈）的实现体（断开逻辑见外层 start_learning）。
 
@@ -3314,6 +3830,32 @@ async def _start_learning_impl(
     # 它是空集，⑥ 的 `not in` 照样成立，不会 NameError。
     closed_ids: set[str] = set()
 
+    # ---- 人工挂起（2026-11-25）----
+    # 「停」不另造断点：已闭合维度每闭合一条就由 save_progress 并集落盘
+    # （maieutic_scaffold.py:1495），续学时 `_did in _prog` 直接跳过
+    # （:4729）。所以这里只在**边界**退出，不打断正在闭合的那一条 ——
+    # 打断它等于把这条维度的证据（代码 + 判词）全丢掉。
+    _rk = str(run_key or "").strip()
+
+    def _pause_here(stage: str) -> bool:
+        if not _rk:
+            return False
+        try:
+            import learn_cancel as _lc
+            if not _lc.is_cancelled(_rk):
+                return False
+            _n = len(closed_ids)
+            out.update(status="paused", paused=True, pause_stage=stage,
+                       why=(f"人工挂起于「{stage}」：已闭合 {_n} 维已落盘，"
+                            f"再投同一题即从断点续学"))
+            _lc.note(_rk, stage=stage)
+            _record(out)
+            print(f"  · 收到挂起请求 —— 在「{stage}」收工"
+                  f"（已闭合 {_n} 维已落盘，重投同一题续学）", flush=True)
+            return True
+        except Exception:
+            return False
+
     # ---- ⓪ 场景隔离：这一轮学的是**哪个后端**，先定死 ----
     # 用户 2026-10-19 两条要求：
     #   「启动 voyager 学习时场景隔离，只学习当前场景」
@@ -3333,7 +3875,9 @@ async def _start_learning_impl(
         _record(out)
         return out
     use_vlml = prof["kind"] == scene_profile.VLML
-    is_local = prof["kind"] == scene_profile.LOCAL
+    # 代码仓库场景（DEV）归「本机」一族：本机就是数据源、走 Maieutic 骨架、
+    # 没有 SQL 面。差别只在于环境由 code_env 提供（编译器而不是文件原语）。
+    is_local = prof["kind"] in (scene_profile.LOCAL, scene_profile.CODE)
     # 课程场景（数学题）：答案是推导出来的，不靠取证。强制"必须调数据源"
     # 只会逼学生编一个假来源 —— 2026-11-14 P 实测：答对 ∠D=30° 仍被判
     # "没调用任何数据源"，RESULT 里还被迫写 basis.from=query_sql。
@@ -3423,6 +3967,8 @@ async def _start_learning_impl(
         _upl_manifest = str(_upl_plan.uploads_manifest(scene) or "")
     except Exception:
         _upl_manifest = ""
+    if _pause_here("拆骨架前"):
+        return out
     plan = task_decompose.plan(question, scene, llm=llm, db_path=db_path,
                                scaffold=_use_scaffold, extras=_upl_manifest,
                                req_id=_req_id)
@@ -4133,11 +4679,79 @@ async def _start_learning_impl(
                         local_agent.set_submit_handler(scene, _submit_fn)
                     except Exception:
                         pass
+                    # ★ 2026-11-30 魔笛手化 × 助产士同构（用户拍板）：
+                    #   finalspec 定稿 = 追问后由**回答者**定下来，回答侧
+                    #   做成可拨开关 MVE_P1_RESPONDER：
+                    #   · human（默认）：本题 phase1 账带 human_frozen 终稿
+                    #     → 零号轮冻结 = 人已答完的会话直接进 Phase2，承诺
+                    #     透传 Phase2/3（写码与 intent-diff 的对账基准）；
+                    #   · llm：拨给 LLM 代答 = 走全套 Phase1（拆骨架/代写/
+                    #     examiner），冻结稿一律不看（防止抄答案）。
+                    _p1_resp = (str(os.environ.get("MVE_P1_RESPONDER")
+                                    or "human")).strip().lower()
+                    _hf_spec = ""
+                    if _p1_resp != "llm":
+                        try:
+                            _hf_spec = _ms.load_human_frozen_spec(
+                                scene, str(question))
+                        except Exception:
+                            _hf_spec = ""
                     while True:
+                        if _pause_here("phase1 轮次之间"):
+                            return out
                         _p1_round += 1
                         _fp_round = {}
                         _stuck_now = []
                         _round_v0 = len(_submit_state["verdicts"])
+                        # ★ 魔笛手化零号轮（2026-11-30）：人冻结的 finalspec
+                        #   直接按 passed 路径记账收工 —— 不做 rollout、不问
+                        #   examiner，承诺即终稿。Phase2 拿它写 finalCode。
+                        if _p1_round == 1 and str(_hf_spec or "").strip():
+                            _spec = str(_hf_spec)
+                            _spec_round = _spec
+                            _last_spec = _spec
+                            _p1_addressed = {
+                                str(d.get("id") or "") for d in _spec_dims
+                                if str(d.get("id") or "")}
+                            _p1_passed = True
+                            _p1_judged = True
+                            _p1_open = []
+                            _p1_qs = []
+                            out["spec_gate"] = {
+                                "addressed": sorted(_p1_addressed),
+                                "addressed_this_round": sorted(_p1_addressed),
+                                "open": [],
+                                "questions": [],
+                                "emergent": [],
+                                "passed": True,
+                                "judge_passed": True,
+                                "judge_open": [],
+                                "only_gate": [],
+                                "origin": "human_frozen",
+                            }
+                            try:
+                                _ms.append_session_event(
+                                    scene, question, "spec_submit", {
+                                        "round": _p1_round,
+                                        "submitted": True,
+                                        "spec": _spec[:4000],
+                                        "human_frozen": True})
+                            except Exception:
+                                pass
+                            try:
+                                _ms.append_spec_round(scene, question, {
+                                    "run": _p1_run,
+                                    "round": _p1_round,
+                                    "spec_text": _spec,
+                                    "questions": [],
+                                    "open": [],
+                                    "addressed": sorted(_p1_addressed),
+                                    "human_frozen": True})
+                            except Exception:
+                                pass
+                            print("  · human_frozen finalspec 已冻结，Phase1 "
+                                  "LLM 短路（魔笛手化）", flush=True)
+                            break
                         # 第一轮做全集；之后只做上一轮判官说还开着的那些
                         # （原版"改整篇"的 MVE 等价：已有作答留在 _ledger，
                         #  只重做没答到的，不把已闭合的重跑一遍烧 token）。
@@ -4181,6 +4795,13 @@ async def _start_learning_impl(
                                 _p1_course = not bool(_sp_p1.grounded(scene))
                             except Exception:
                                 _p1_course = False
+                            _p1_code = False
+                            try:
+                                import scene_profile as _sp_c1
+                                _p1_code = (_sp_c1.profile(scene).get("kind")
+                                            == _sp_c1.CODE)
+                            except Exception:
+                                _p1_code = False
                             if _p1_course:
                                 # 无外部材料的场景（推导型）：Phase1 交的是
                                 # **这一题的解答**（依据 + 代入 + 结果 + 验算），
@@ -4220,20 +4841,56 @@ async def _start_learning_impl(
                                        "②算/出题——怎么从题面独立推出答案、怎么跟真"
                                        "值核；③交出什么——RESULT 里有哪些键、每个键"
                                        "是什么形态。每步一句，别写笼统口号。")
-                            # 证据块要求（2026-11-17）：verify_claim 场景在作答
-                            # 要求里直接写明 —— 不写就是「LLM 判过→机检拒」白烧
-                            # 一整轮（实测 3 次 status=failed，452s/次）。
-                            try:
-                                import scenes as _sc_p1
-                                if bool((_sc_p1.get_scene(scene) or {}).get(
-                                        "verify_claim")):
-                                    _q1 += '\n\n【证据要求】答案末尾必须附一段 ' + chr(96)*3 + 'mve_verify' + chr(96)*3 + ' 代码块（JSON，与 python 代码块并列独立）：{\"refs\": [{\"file\": \"模块名.py\", \"line\": 行号, \"expect\": \"该行包含的片段\"}]} —— file 相对仓库 mve/ 目录写（可先 read_file 核对行号再写），关键承诺各附至少一条真实引用；没有证据块的答案判过也不算完成。'
-                            except Exception:
-                                pass
+                            # ★ 2026-11-18（对照原版 maieutic 撤回）：Phase1 不带【证据要求】。
+                            # 原版 Phase1 = textarea 承诺（spec/route.ts:14-17 只收 specText；
+                            # spec-examiner.ts 判「concrete commitment」，编辑器 Phase2 才解锁），
+                            # 本函数上方 _p1_sys 也明写「这一轮不执行、不取数」—— 行号只有执行
+                            # 才能产生，把它要求进 Phase1 与自己的口径直接矛盾（open_quiz 卡死
+                            # 的上游之一：学生被逼在承诺轮里「用代码扫 def 行号」）。
+                            # verify refs 归 Phase2 finalCode：local_agent.py:737-746 对 verify_claim
+                            # 场景自带同款注入；机检闸在 ⑤' 完成判定统一跑，证据从 Phase2 的
+                            # RESULT 里读 —— Phase1 不需要也不会有。
                             _crit = ""
-                            if _p1_round > 1 and str(
-                                    (out.get("spec_gate") or {}).get("reason")
-                                    or "").startswith("编排层代交未获判词"):
+                            _sg_r_prev = str(
+                                (out.get("spec_gate") or {}).get("reason")
+                                or "")
+                            # ★ 2026-11-25 评语回灌逼重写（用户拍板「做评语回灌
+                            #   逼重写，但编排层代交别删」）：上一轮代交被
+                            #   _submit_fn 的 hash 比对拒收（「与上一次提交一字
+                            #   不差——这不是修改」）。此前下一轮只给一句泛泛
+                            #   的「写成陈述句」，还照旧回填【上次你交的整篇】
+                            #   → 学生拿着素材照抄 → 再代交 → 再拒，连续 3 轮
+                            #   烧完兜底停（req_0327~0329 实证 4 轮 40s/轮）。
+                            #   原版语义是把 Critique 塞回 human message 逼
+                            #   重写 —— 现在补全：①明说拒收原因 + 禁止复述；
+                            #   ②把仍开维度的**原问题**列出来逼逐条重答；
+                            #   ③不给【上次你交的整篇】（见下方 _prev_txt 条件）
+                            #   —— refine 失败就强制 restart。
+                            _rewrite_mode = False
+                            # ★ 2026-11-25 接线 _spec_same：整篇守卫给了宽限
+                            #   （上一轮与更早一轮逐字相同）时也进重写模式，
+                            #   不再只依赖判官 reason 恰好含「一字不差」。
+                            if (_p1_round > 1
+                                    and ("一字不差" in _sg_r_prev
+                                         or int(_spec_same or 0) >= 1)):
+                                _rewrite_mode = True
+                                _rew_ids = {str(x) for x in
+                                            ((out.get("spec_gate") or {})
+                                             .get("open") or [])}
+                                _rew_qs: list[str] = []
+                                for _d3 in _spec_dims:
+                                    if str(_d3.get("id") or "") in _rew_ids:
+                                        _q3 = str(_d3.get("question") or "").strip()
+                                        if _q3:
+                                            _rew_qs.append(_q3)
+                                _crit = ("上一轮的提交与更早一轮一字不差"
+                                         "——复读不是修改。这一轮"
+                                         "**禁止照抄上一轮的话**，针对下面仍未"
+                                         "闭合的维度，每条用一句**新的、具体的**"
+                                         "承诺回答（选什么/依据什么/产出什么）："
+                                         + "\n".join("- " + q for q in _rew_qs[:6]))
+                            elif _p1_round > 1 and _sg_r_prev.startswith(
+                                    "编排层代交未获判词"):
                                 _crit = ("上一轮判官没能出判词。这一轮把整篇"
                                          "打算写成陈述句（每条维度一句承诺 + "
                                          "你依据的表/列），不要只写查询代码。")
@@ -4246,7 +4903,9 @@ async def _start_learning_impl(
                                          "陈述**——每个维度一句承诺。这一轮"
                                          "把整篇写出来。")
                             _prev_txt = ""
-                            if _p1_round > 1 and _last_spec:
+                            # 重写模式（上一轮一字不差被拒）不回填上次整篇：
+                            # 给了它就会照抄 —— 素材消失才逼得出新句子。
+                            if _p1_round > 1 and _last_spec and not _rewrite_mode:
                                 # 原版 render_human_message 的 "Code from the last
                                 # round"：上一轮产物回填，学生**在它上面改**
                                 # （"refine, not restart"）—— 属于资料区，留
@@ -4269,6 +4928,13 @@ async def _start_learning_impl(
                                              "结论；答不到就如实说还差什么）：\n"
                                              + _qs_txt)
                             _env1 = _env_obs_block(db_path)
+                            # 代码仓库场景：学生侧与骨架侧看**同一份材料**
+                            # （文件树 + 题面点名文件的原文）。只读，不执行。
+                            _ce_blk1 = _code_env_block(scene, _q1)
+                            print(f"  · [p1材料] scene={scene!r} code_kind={_p1_code} "
+                                  f"env_block={len(_ce_blk1)}字", flush=True)
+                            if _ce_blk1.strip():
+                                _env1 = ((_env1 + "\n\n") if _env1 else "") + _ce_blk1
                             _bind_db = exec_db or db_path
                             try:
                                 import source_binding as _sb2
@@ -4308,6 +4974,28 @@ async def _start_learning_impl(
                                         "如实写「还差什么」，不要糊过去。\n"
                                         "⚠️ 结果要用题目给的量算出来，对应关系"
                                         "的方向不能反（谁比谁、哪两条是对应边）。")
+                                elif _p1_code:
+                                    # 代码仓库场景（DEV）：材料已经把仓库原文
+                                    # 摆在下面了 —— 学生要写的是**具体承诺**
+                                    # （哪个文件哪一行、改成什么、跑什么命令、
+                                    # 看到什么算过），不是「我打算去看看」。
+                                    _p1_sys = (
+                                        "你是学生。这一轮交的不是代码、不是执行"
+                                        "结果，是一整篇【打算】（spec）：你打算改"
+                                        "哪个文件的哪一行、改成什么、跑哪条命令、"
+                                        "看到什么输出才算通过、交付时怎么给 "
+                                        "file:line 引用。分条写，每条一句完整的"
+                                        "话。\n"
+                                        "⚠️ 仓库的文件树与题面点名文件的原文已经"
+                                        "在下面给全了 —— 直接按它写出具体行号与"
+                                        "改法，不要假设目录结构，不要写「我需要"
+                                        "查看」「我将去读」。\n"
+                                        "⚠️ 只写承诺本身：不要复述题目要求、不要"
+                                        "讨论「我该怎么写」、不要输出思考过程或"
+                                        "自问自答。\n"
+                                        "⚠️ 这一轮不执行、不跑测试：不要编造运行"
+                                        "结果（比如「2 passed」），只写你打算跑"
+                                        "哪条命令、看到什么才算过。")
                                 else:
                                     _p1_sys = (
                                         "你是学生。这一轮交的不是代码、不是执行"
@@ -4325,7 +5013,7 @@ async def _start_learning_impl(
                                     "【题面】" + str(question).strip()
                                     + "\n\n【数据源的真实结构】（承诺口径时"
                                       "参照）：\n"
-                                    + (_env1 if exec_db else "")
+                                    + (_env1 or "")
                                     + str(_prev_txt or "")
                                     + (("\n\n" + str(_crit_out)) if _crit_out
                                        else ""))
@@ -4340,9 +5028,26 @@ async def _start_learning_impl(
                                     else:
                                         from voyager_vlml.llm import chat \
                                             as _p1_chat
+                                        # ★ 2026-11-25（req_...d2e 十余轮 spec
+                                        #   只有 1~2 字符的根因）：直调不传
+                                        #   max_tokens → 默认 1200，glm-5.3 思考
+                                        #   段把配额吃光 → content 空 → 兜底
+                                        #   reasoning_content 也被同一配额截断
+                                        #   → 学生「整篇」= 思考开头 1~2 字。
+                                        #   与 local_agent.call 同款（env 可调）。
                                         _p1_text = str(await asyncio.to_thread(
                                             _p1_chat, _p1_msgs,
-                                            temperature=0.2) or "")
+                                            temperature=0.2,
+                                            max_tokens=int(os.environ.get(
+                                                "MVE_SOLVE_MAX_TOKENS") or 8192),
+                                            timeout=float(os.environ.get(
+                                                "MVE_SOLVE_TIMEOUT") or 300),
+                                            # ★ 2026-11-25（实证 finish=length、
+                                            #   content 只剩 '##'）：思考段把
+                                            #   max_tokens 全吃光。整篇 spec 是
+                                            #   结构化清单，不需要思考段 —— 关掉
+                                            #   让 content 拿全额预算。
+                                            thinking="disabled") or "")
                                 except Exception as _p1e:
                                     obs1 = [{"ok": False, "tool": "spec_draft",
                                              "rows": 0, "data": None,
@@ -4371,7 +5076,7 @@ async def _start_learning_impl(
                                     db_path=exec_db,
                                     submit_fn=_submit_fn,
                                     deliver="prose",
-                                    context=((_env1 if exec_db else "")
+                                    context=((_env1 or "")
                                              + _face_ctx + _bind_tip + _prev_txt))
                             else:
                                 obs1, code1 = await agent.solve(
@@ -4436,6 +5141,8 @@ async def _start_learning_impl(
                         else:
 
                             for _d in ([] if milestone_retry else _round_dims):
+                                if _pause_here("维度之间"):
+                                    return out
                                 _did = str(_d.get("id") or "")
                                 _q1 = str(_d.get("question") or "").strip()
                                 if not _q1:
@@ -4596,6 +5303,11 @@ async def _start_learning_impl(
                                 # env_obs 块一次 attempt 算一次（库只读，rollout 内
                                 # 不会变；db_observation 无缓存，每步打库是浪费）。
                                 _env1 = _env_obs_block(db_path)
+                                # 同 :4473 —— code 场景的材料（只读原文）
+                                _ce_blk2 = _code_env_block(scene, _q1)
+                                if _ce_blk2.strip():
+                                    _env1 = ((_env1 + "\n\n") if _env1
+                                             else "") + _ce_blk2
 
                                 # 来源绑定（2026-10-31，A 项）：维度题面点名了本库哪张表，
                                 # 就在执行前把「答案必须来自这几张表」讲成硬约束 —— 判据
@@ -4631,7 +5343,7 @@ async def _start_learning_impl(
                                         # 「这张表里没有答案」→ 换 gh_read 去读仓库。
                                         # 这就是"见人说人话"，不是我们替它分类。
                                         # _face = 题面 + 随题出现的维度清单（助产士给的输入）。
-                                        context=((_env1 if exec_db else "")
+                                        context=((_env1 or "")
                                                  + _face_ctx + _bind_tip))
                                     # ⚠️ 代码路径的观测**必须汇进顶层**（2026-11-07 修）：
                                     # 只有下面 else（VLML）分支有 `observations.extend(obs1)`，
@@ -5504,13 +6216,31 @@ async def _start_learning_impl(
                                 out.setdefault("stuck", []).append(
                                     {"id": "no_delivery"})
                                 break
+                            # ★ 打转宽限（2026-11-25，接线 _spec_same）：原版
+                            #   这里第一次逐字相同就 break —— 但评语回灌逼重写
+                            #   （下一轮组装消息处）要**进到下一轮**才生效，
+                            #   break 掉学生永远拿不到强制重写指令（req_20261125
+                            #   实证：P1 第 2 轮复读 → break → failed spec 未
+                            #   冻结）。现在第一次相同只给一轮宽限：记
+                            #   _spec_same，下一轮组装消息走 _rewrite_mode
+                            #   （禁照抄 + 列仍开维度原问题 + 不回填上次整篇）；
+                            #   连续两轮相同才如实记未闭合。
                             if (_spec_fp_prev and _fp_w == _spec_fp_prev
                                     and not _spec_empty):
-                                print("  · 原地打转：整篇与上一轮逐字相同 —— "
-                                      "助产士已问到，机器没进展，如实记未闭合",
-                                      flush=True)
-                                out.setdefault("stuck", []).append({"id": "whole"})
-                                break
+                                _spec_same = int(_spec_same or 0) + 1
+                                if _spec_same >= 2:
+                                    print("  · 原地打转：整篇连续 2 轮与上一轮"
+                                          "逐字相同（已给一轮宽限走评语回灌）"
+                                          "—— 助产士已问到，机器没进展，"
+                                          "如实记未闭合", flush=True)
+                                    out.setdefault("stuck", []).append(
+                                        {"id": "whole"})
+                                    break
+                                print("  · 打转宽限：整篇与上一轮逐字相同 —— "
+                                      "先不收，下一轮评语回灌逼重写"
+                                      "（连续 2 轮相同才记未闭合）", flush=True)
+                            else:
+                                _spec_same = 0
                             _spec_prev_empty = _spec_empty
                             _spec_fp_prev = _fp_w
                         if _p1_passed:
@@ -5709,6 +6439,8 @@ async def _start_learning_impl(
                                 # cube_root_definition」）。
                                 _ft = _final_text_of(_spec_dims, _ledger,
                                                      str(_spec or ""))
+                                if _pause_here("进入 phase2 前"):
+                                    return out
                                 _fc = await phase2_final_code(
                                     scene, question, _ft,
                                     _spec_dims,
@@ -5723,7 +6455,18 @@ async def _start_learning_impl(
                                     llm=llm, topic_id=str(_tid or ""),
                                     # 重做这一遍：不带上一遍的底稿（同遍内仍然
                                     # 逐轮改自己那份，那是"改代码"，不是"抄成品"）
-                                    no_draft=bool(fresh))
+                                    no_draft=bool(fresh),
+                                    run_key=_rk)
+                                if (_fc or {}).get("paused"):
+                                    out.update(
+                                        status="paused", paused=True,
+                                        pause_stage=str(
+                                            (_fc or {}).get("pause_stage")
+                                            or "phase2 轮次之间"),
+                                        why=str((_fc or {}).get("why")
+                                                or "人工挂起"))
+                                    _record(out)
+                                    return out
                                 # ══ 过关判据（照助产士原版 submit 路由）════
                                 # 原版：Phase1 冻结 finalText → 学生交 finalCode →
                                 # intent-diff 把 finalText 与 finalCode **逐条对账**，
@@ -5800,9 +6543,15 @@ async def _start_learning_impl(
                                     # 一份真跑得通的程序，**与"过关"无关**：原版
                                     # 学生随时能点提交，没过关的提交才走 Phase3
                                     # 逐条解释。
+                                    # ★ 2026-11-26（用户口径「零异常才允许
+                                    # submitted」）：交卷前提是**沙箱真跑零
+                                    # 异常**（`run_gate`），不再由「有代码文本」
+                                    # 决定；否则一跑就崩的交付物也能交上去，
+                                    # Phase3 只能拿它跟 spec 对账。
                                     "submitted": bool(
-                                        _p2_verdict
-                                        or str(_fc.get("code") or "").strip()),
+                                        str(_fc.get("code") or "").strip()
+                                        and _fc.get("run_gate")),
+                                    "run_gate": bool(_fc.get("run_gate")),
                                     "rounds": int(_fc.get("rounds") or 0),
                                     # 与 finalText 对不上的条数（0 = 全兑现）
                                     "divergences": len(_p2_divs),
@@ -6024,6 +6773,11 @@ async def _start_learning_impl(
                                             for s in (_py_skills or [])][:8]),
                                 draft_from=str(_p2rec.get("draft_from") or ""))
                             _ms.save_phase2(scene, question, _p2rec)
+                            # 让内存里的 phase2 也带上这次提交的身份（run +
+                            # 时刻）：Phase3 要用它标"对的是哪一次提交"，
+                            # 面板要用它判 Phase3 的账是不是上一轮的残留。
+                            out["phase2"]["submitted_at"] = _p2rec["submitted_at"]
+                            out["phase2"]["run"] = _p2rec["run"]
                         except Exception:
                             pass
                     if (_whole and bool(_p1_passed) and str(_spec or "").strip()
@@ -6040,6 +6794,21 @@ async def _start_learning_impl(
                                            reason="finalCode 已交，对账 spec vs code")
                         except Exception:
                             pass
+                        # ★ 2026-11-26（用户口径：修订版也要过同一条执行门）：
+                        #   P3 的修订会**真跑并 write_file 落盘**，所以先留一份
+                        #   仓库快照；修订没过门就把被覆盖的文件还原（不删新文件）。
+                        _p3_snap, _p3_repo = "", ""
+                        try:
+                            import code_env as _ce3
+                            _p3_repo = str(_ce3.repo_of(str(scene or "")) or "")
+                            if _p3_repo and os.path.isdir(_p3_repo):
+                                import shutil as _sh3
+                                _p3_snap = ("/tmp/mve_p3_snap_"
+                                            + time.strftime("%Y%m%d_%H%M%S"))
+                                _sh3.copytree(_p3_repo, _p3_snap,
+                                              dirs_exist_ok=True)
+                        except Exception:
+                            _p3_snap = ""
                         try:
                             # Phase3 加**总时限**：它是"复盘"，而学习本身
                             # （Phase1 闭合 + Phase2 交码）在它之前就完成了。
@@ -6066,9 +6835,23 @@ async def _start_learning_impl(
                                                  if _p2_diff_known else None),
                                 milestone_name=str(
                                     ((_mst or {}).get("milestone")
-                                     or {}).get("name") or "")),
+                                     or {}).get("name") or ""),
+                                # 这份对账对的是**哪一次 Phase2 提交**（2026-11-19）。
+                                # Phase2 重跑会覆盖 open_items，而 Phase3 超时/被杀
+                                # 时 req 里残留的是上一轮的问答 —— 带上这两个标识，
+                                # 面板/读账才能判出"这批批评本轮没被问过"。
+                                phase2_run=int(
+                                    ((out.get("phase2") or {}).get("run"))
+                                    or _p1_run or 0),
+                                phase2_submitted_at=str(
+                                    (out.get("phase2") or {})
+                                    .get("submitted_at") or "")),
+                                # 240s 对三条分歧不够（2026-11-19 实测：两条
+                                # 作答 67s + 修订 34s；三条那轮 240s 直接超时，
+                                # 一条也没问成）。默认放到 360s，仍可用
+                                # MVE_P3_TIMEOUT 覆盖。
                                 timeout=float(os.environ.get("MVE_P3_TIMEOUT")
-                                              or 240.0))
+                                              or 360.0))
                             _p3 = out["phase3"] or {}
                             _c3 = _p3.get("counts") or {}
                             if _p3.get("divergences"):
@@ -6088,15 +6871,64 @@ async def _start_learning_impl(
                                 print("  · Phase3 跳过："
                                       + str(_p3["skipped"])[:140], flush=True)
                         except asyncio.TimeoutError:
-                            out["phase3"] = {
-                                "skipped": ["Phase3 对账超时（Phase1/Phase2 已完成，"
-                                            "对账留到下次同一题）"],
-                                "timed_out": True}
-                            print("  · Phase3 超时 —— 学习已记账，对账留到下次",
-                                  flush=True)
+                            # ★ 2026-11-19：超时**必须如实落账**。
+                            #   以前只往内存写一句 skipped（不 save），req 文件里
+                            #   的 phase3 还停在上一轮 —— 实测 19:29 那轮：phase2
+                            #   已是三条新批评，phase3 挂着 19:08-19:09 的两条旧
+                            #   问答（`tool_path_changed` 新旧同名），读账的人根本
+                            #   看不出这批批评一条都没问过。进度取自 Phase3 内部的
+                            #   逐条增量落盘（已答几条、哪些答了都在盘上）。
+                            _p3t: dict[str, Any] = {}
+                            try:
+                                import maieutic_scaffold as _ms_p3t
+                                _p3t = dict(_ms_p3t.load_phase3(scene, question)
+                                            or {})
+                            except Exception:
+                                _p3t = {}
+                            _t_done = int(_p3t.get("answered") or 0)
+                            _t_tot = int((_p3t.get("counts") or {})
+                                         .get("total") or
+                                         len(_p3t.get("divergences") or []))
+                            _p3t["timed_out"] = True
+                            _p3t["answered"] = _t_done
+                            _p3t["skipped"] = (
+                                list(_p3t.get("skipped") or [])
+                                + ["Phase3 对账超时（已答 %d/%d 条，"
+                                   "对账留到下次同一题）" % (_t_done, _t_tot)])
+                            _p3t["phase2_run"] = int(
+                                ((out.get("phase2") or {}).get("run")) or 0)
+                            _p3t["phase2_submitted_at"] = str(
+                                (out.get("phase2") or {}).get("submitted_at") or "")
+                            try:
+                                _ms_p3t.save_phase3(scene, question, _p3t)
+                            except Exception:
+                                pass
+                            out["phase3"] = _p3t
+                            print("  · Phase3 超时 —— 已答 "
+                                  + str(_t_done) + "/" + str(_t_tot)
+                                  + " 条已落账，对账留到下次", flush=True)
                         except Exception as _p3e:
-                            out["phase3"] = {
-                                "error": f"{type(_p3e).__name__}: {_p3e}"}
+                            # 异常同样不能只写内存：盘上至少要有本轮的分歧清单
+                            # 与已答进度，否则下次读到的还是上一轮的旧账。
+                            _p3e_rec: dict[str, Any] = {}
+                            try:
+                                import maieutic_scaffold as _ms_p3e
+                                _p3e_rec = dict(_ms_p3e.load_phase3(scene, question)
+                                                or {})
+                                _p3e_rec["error"] = (f"{type(_p3e).__name__}: "
+                                                     f"{_p3e}")
+                                _p3e_rec["phase2_run"] = int(
+                                    ((out.get("phase2") or {})
+                                     .get("run")) or 0)
+                                _p3e_rec["phase2_submitted_at"] = str(
+                                    (out.get("phase2") or {})
+                                    .get("submitted_at") or "")
+                                _ms_p3e.save_phase3(scene, question, _p3e_rec)
+                            except Exception:
+                                pass
+                            out["phase3"] = (_p3e_rec or
+                                             {"error": f"{type(_p3e).__name__}: "
+                                                       f"{_p3e}"})
                         # Phase3 的结论回写「过关」：助产士原版的会话是在
                         # 提交 → 对账 → **逐条解释/修订** 之后完结的，并不要求
                         # "提交那一刻就 0 分歧"。所以：
@@ -6105,8 +6937,54 @@ async def _start_learning_impl(
                         _p3v = out.get("phase3") or {}
                         _c3v = _p3v.get("counts") or {}
                         _p3_total = int(_c3v.get("total") or 0)
+                        # ★ 2026-11-26：修订版必须过**同一条执行门**
+                        #   （沙箱真跑零异常 + RESULT 非空）才算兑现。
+                        #   此前 `revision_choice=="revised"` 直接算过关 ——
+                        #   一份把可用平台改成演示壳的修订也被记「已验证」。
+                        _p3_rev_ok, _p3_rev_why = False, ""
+                        if str(_p3v.get("revision_choice") or "") == "revised":
+                            _rcode3 = str(_p3v.get("revised_code") or "")
+                            if not _rcode3.strip():
+                                _p3_rev_why = "修订版是空代码"
+                            else:
+                                try:
+                                    import skill_debug as _sd3
+                                    _rr3 = _sd3.run_code(
+                                        _rcode3, str(scene or ""),
+                                        db_path=str(exec_db or db_path),
+                                        scene_dir=str(local_dir or exec_dir
+                                                      or ""),
+                                        quiet=True,
+                                        timeout=float(os.environ.get(
+                                            "MVE_SKILL_GATE_TIMEOUT") or 120))
+                                    _p3_rev_ok = (bool(_rr3.get("ok"))
+                                                  and bool(_rr3.get("RESULT")))
+                                    if not _p3_rev_ok:
+                                        _p3_rev_why = str(
+                                            _rr3.get("error")
+                                            or "修订版真跑没产出 RESULT")[:200]
+                                except Exception as _e3:
+                                    _p3_rev_why = (f"{type(_e3).__name__}: "
+                                                   f"{_e3}")[:200]
+                            _p3v["revision_run"] = {"ok": bool(_p3_rev_ok),
+                                                    "why": _p3_rev_why}
+                            if not _p3_rev_ok:
+                                print("  · P3 修订没过执行门｜"
+                                      + _p3_rev_why[:160], flush=True)
+                                # 还原被这份修订覆盖掉的 P2 落盘产物
+                                try:
+                                    import shutil as _sh3b
+                                    if (_p3_snap and _p3_repo
+                                            and os.path.isdir(_p3_snap)):
+                                        _sh3b.copytree(_p3_snap, _p3_repo,
+                                                       dirs_exist_ok=True)
+                                        print("  · 已把落盘产物还原成 P2 的版本",
+                                              flush=True)
+                                except Exception as _e_r3:
+                                    print("  · P3 还原失败："
+                                          + str(_e_r3)[:160], flush=True)
                         _p3_ok = (
-                            str(_p3v.get("revision_choice") or "") == "revised"
+                            _p3_rev_ok
                             or (_p3_total > 0
                                 and int(_c3v.get("aligned") or 0) == _p3_total))
                         if _p3_ok and (out.get("phase2") or {}):
@@ -6238,24 +7116,34 @@ async def _start_learning_impl(
             out.pop("_mat_real", None)      # 只是轮内口径，不进 run_log
             if _mat_n:
                 real = True
+            # 2026-11-18：Phase1 的 spec_draft 草稿**不是执行**（原版
+            # maieutic：Phase1 无执行、编辑器 Phase2 才解锁）。此前草稿被
+            # 算进 calls/rows/real_calls —— 写一轮 spec 就"取到 1 行"，
+            # 还可能被上面 _env_src 绑上 data_sources 直接算成真取到
+            # （open_quiz 两轮 trace"真取到✅"实为一行数没取）。执行账
+            # 一律排除草稿；草稿只留在 observations/answer（过程记录与
+            # 知识型任务的答案来源）。闸门 real 的口径不动（whole-mode
+            # 「推理算作答」场景的 no_data 闸门依赖草稿成立）。
+            _exec_obs = [o for o in (observations or [])
+                         if str(o.get("tool") or "") != "spec_draft"]
             out["execution"] = {
                 "ok": real, "sql": sql,
-                "calls": max(len(observations or []), _mat_n),
+                "calls": max(len(_exec_obs), _mat_n),
                 # 「真取到」只数**真的有数据源支撑**的观察：知识型答案（RESULT 是一段
                 # 回答、没有任何数据源调用）不该记成"取到数"——否则日志会自欺
                 # （2026-10-19 实测：养育问题打出了"真取到=1"）。
                 "real_calls": max(
-                    sum(1 for o in (observations or [])
+                    sum(1 for o in _exec_obs
                         if _has_real([o]) and (o.get("data_sources") or [])),
                     _mat_n, _course_real),
                 "rows": max(
                     sum(int(o.get("rows") or 0)
-                        for o in (observations or []) if o.get("ok")),
+                        for o in _exec_obs if o.get("ok")),
                     _mat_n, _p2r),
-                "data_sources": sorted({s for o in (observations or [])
+                "data_sources": sorted({s for o in _exec_obs
                                         for s in (o.get("data_sources") or [])}),
                 "evidence": ("data" if any(o.get("data_sources")
-                                           for o in (observations or []))
+                                           for o in _exec_obs)
                              else "knowledge"),
             }
             # 材料账挂在 result 顶层（execution.evidence 是另一个含义：data/knowledge）
@@ -6423,15 +7311,24 @@ async def _start_learning_impl(
             out["_gate_texts"] = "\n".join(_gt)[-30000:]
         except Exception:
             pass
+        # 结构化证据面（2026-11-18）：RESULT["verify"] —— 学生交的是程序，
+        # 证据写不进「答案文本」，必须能从 RESULT 里直接读到原始 dict。
+        try:
+            _vc = _verify_claim_from_obs(observations)
+            if _vc:
+                out["_verify_claim"] = _vc
+        except Exception:
+            pass
         _ok2, _why2 = _tcg._verify_claim_gate(scene, out)
         if not _ok2:
             out["critic"]["success"] = False
             out["critic"]["critique"] = (
                 "证据机检未过：" + str(_why2 or "")[:200] +
-                "｜请在答案末尾附一段 ```mve_verify``` 代码块（JSON）："
-                '{"refs": [{"file": "模块名.py", "line": 行号, '
-                '"expect": "该行包含的片段"}]} —— file 相对仓库 mve/ '
-                '目录写，行号与片段必须真实存在（可先 read_file 核对）')[:400]
+                "｜把证据放进 RESULT 的 verify 字段："
+                'RESULT = {..., "verify": {"refs": [{"file": "模块名.py", '
+                '"line": 行号, "expect": "该行包含的片段"}]}} —— file 相对仓库 '
+                'mve/ 目录写，line/expect 必须真实；用代码扫出 def 行号再写，'
+                '别凭记忆（也可在答案末尾附 ```mve_verify``` 块）')[:400]
             _ok = False
             _crit = out["critic"]["critique"]
             print("  · 证据机检：未过 —— " + str(_why2 or "")[:160], flush=True)
@@ -6450,16 +7347,9 @@ async def _start_learning_impl(
         _record(out)
         return out
 
-    # 技能有效记账（2026-11-17 补链）：本轮判过（含证据机检闸口放行），
-    # 注入过的技能按原版语义 mark_result(..., True) —— ok≤hits 不变量由
-    # mark_result 内部兜底。未判过的路径不记（让低效技能自然沉底）。
-    try:
-        import skill_store as _ssr
-        _ik = [k for k in (out.get("_injected_skill_keys") or []) if k]
-        if _ik:
-            _ssr.mark_result(_ik, True)
-    except Exception:
-        pass
+    # 技能有效记账已统一进 _record（2026-11-18）：ok 不再记「整轮过证据
+    # 门」而是记「注入后真取到数」—— critic 的尺子归 critic，技能的尺子
+    # 是取数。各 return 路径都过 _record，不会漏记。
 
     # ---- ⑥ 判过 → 图谱建点 + 掌握 + 配方入库（复用消费侧同一套账）----
     try:
@@ -6670,7 +7560,38 @@ def _record(result: dict[str, Any]) -> None:
     result["finished_at"] = round(time.time(), 1)
     _LAST.append(result)
     del _LAST[:-_LAST_MAX]
-    # ---- run_log 一行（轨迹页可见；写失败不拦学习本身）----
+    # ---- 学习轨迹账 + 技能命中率接现账（2026-11-18 用户拍板）----
+    # 轨迹页不再读 run_log（原版练习线的账，coverage/score 恒空，
+    # 里程碑点亮了它还记 failed），改读 learn_trace.jsonl：一次 learn()
+    # 一行，字段 = MVE 现在真正看的指标（Phase1 spec 冻结 / Phase2
+    # finalCode 交付 / 取数真行数 / 里程碑闭合与点亮 / 证据门开关）。
+    # 技能「有效」（ok）同步换尺：不再等整轮过证据门，而是「注入后这轮
+    # 真取到数」（real_calls/rows>0；知识型场景降级为 critic 判过）——
+    # 与 _light_up_milestone 的 fetched 口径同一条。hits 仍是注入次数
+    # （⑤ 里 mark_used），ok≤hits 不变量不变。
+    try:
+        import learn_trace as _lt
+        _trow, _fetched = _lt.row_from_result(result)
+        _lt.append(_trow)
+        _ik = [k for k in (result.get("_injected_skill_keys") or []) if k]
+        if _ik:
+            import skill_store as _ssr
+            # 2026-11-18 分母修正：先把「这轮真进了执行」记到 runs，
+            # 再记「取到数」到 ok —— 率 = ok/runs。进了执行就记 runs，
+            # 即使最后没取到数（那才是配方该背的账）；Phase1 就死的轮
+            # 不进 runs，否则分母被不可满足的轮稀释成「全员失效」。
+            _entered = bool(_fetched or _trow.get("phase2_submitted")
+                            or int(_trow.get("fetch_calls") or 0) > 0)
+            if _entered:
+                try:
+                    _ssr.mark_reached(_ik)
+                except Exception:
+                    pass
+            if _fetched:
+                _ssr.mark_result(_ik, True)
+    except Exception:
+        pass
+    # ---- run_log 一行（planner/exam 等旧消费方还要读；写失败不拦学习）----
     try:
         import run_log
         status = str(result.get("status") or "")

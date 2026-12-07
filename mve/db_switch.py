@@ -63,20 +63,74 @@ def current_path() -> str:
     return _abs(p) if p else str(DEFAULT_DB)
 
 
+def is_sqlite(path: str = "") -> bool:
+    """按**文件头**判是不是 SQLite（不靠后缀猜：.db 两种库都有人用）。
+
+    BIRD / Spider 这类公开多表基准库原生就是 SQLite，而它们的「脏值」（int
+    列里混着 '182.88'）转 duckdb 会因强类型转换丢值 —— 所以场景库要能直接
+    读 sqlite，而不是一律先转 duckdb（2026-11-28 实测：11 库里有 4 个转不过）。
+    """
+    try:
+        with open(str(path), "rb") as fh:
+            return fh.read(16) == b"SQLite format 3\x00"
+    except Exception:
+        return False
+
+
+def open_readonly(path: str):
+    """按**引擎**只读打开一个库，返回 (conn, "sqlite"|"duckdb")。
+
+    为什么要有这一层：出题侧（open_quiz 的 schema / 参考 SQL 自检）和裁判侧
+    都直接 `duckdb.connect(...)`，于是「场景库是 sqlite」这件事在每一处都要
+    各写一遍分支。收在一处，谁要读库谁来拿。
+    """
+    f = Path(str(path or "").strip())
+    if is_sqlite(str(f)):
+        import sqlite3
+        return sqlite3.connect(f"file:{f}?mode=ro", uri=True), "sqlite"
+    import duckdb
+    return duckdb.connect(str(f), read_only=True), "duckdb"
+
+
+def _sqlite_tables(f: Path) -> list[str]:
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{f}?mode=ro", uri=True)
+    except Exception:
+        return []
+    try:
+        return sorted(r[0] for r in con.execute(
+            "select name from sqlite_master where type='table' "
+            "and name not like 'sqlite_%'").fetchall())
+    except Exception:
+        return []
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+
 def list_tables(path: str = "") -> list[str]:
-    """实查某个库里的表名（SHOW TABLES 实查，不手写清单）。
+    """实查某个库里的表名（SHOW TABLES / sqlite_master 实查，不手写清单）。
 
     为什么要这个函数：`orchestrate.init_scene` 早就调 `db_switch.list_tables`
     —— 但这个函数**之前不存在**，调用点包在 try/except 里，表发现一直静默
     失败（tables 恒 []）→ 「场景自带数据源时注册针对性原语」这条路从来没
     生效过。表名是**问库问出来的**，换库自动跟着换。
 
+    2026-11-28：支持 SQLite（按文件头判引擎），BIRD/Spider 这类原生 sqlite
+    场景库不用先转 duckdb。
+
     失败（库不存在/打不开）返回 []，由调用方决定怎么如实报。
     """
     p = str(path or "").strip() or current_path()
     f = Path(p)
-    if not f.exists() or f.suffix.lower() not in (".duckdb", ".db", ".ddb"):
+    if not f.exists() or f.suffix.lower() not in (
+            ".duckdb", ".db", ".ddb", ".sqlite", ".sqlite3"):
         return []
+    if is_sqlite(str(f)):
+        return _sqlite_tables(f)
     try:
         import duckdb
         con = duckdb.connect(str(f), read_only=True)
@@ -94,10 +148,27 @@ def list_tables(path: str = "") -> list[str]:
 
 
 def table_columns(path: str, table: str) -> list[str]:
-    """实查某张表的列名（DESCRIBE 实查，不手写清单）。"""
+    """实查某张表的列名（DESCRIBE / PRAGMA table_info 实查，不手写清单）。"""
     f = Path(str(path or "").strip() or current_path())
-    if not f.exists() or f.suffix.lower() not in (".duckdb", ".db", ".ddb"):
+    if not f.exists() or f.suffix.lower() not in (
+            ".duckdb", ".db", ".ddb", ".sqlite", ".sqlite3"):
         return []
+    if is_sqlite(str(f)):
+        try:
+            import sqlite3
+            con = sqlite3.connect(f"file:{f}?mode=ro", uri=True)
+        except Exception:
+            return []
+        try:
+            return [r[1] for r in con.execute(
+                f'PRAGMA table_info("{str(table)}")').fetchall()]
+        except Exception:
+            return []
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
     try:
         import duckdb
         con = duckdb.connect(str(f), read_only=True)

@@ -41,6 +41,7 @@ import fnmatch
 import json
 import os
 import re
+import sys as _sys
 from pathlib import Path
 from typing import Any
 
@@ -301,11 +302,18 @@ PROMPT_SYSTEM = """你是本机数据助手。你能用的是**这个应用工�
   web_search(query, max_results=5)  → 联网搜索，返回 [{"title","url","snippet"}]
   web_fetch(url)                    → 抓一个公网页面的正文文本（只读、限长）
 
-⚠️ 这个环境里**没有 import**：`os` / `json` / `pandas` 都用不了，写 `os.path`
-就是 ImportError。要文件名用 `list_files` 结果里的 name，要 JSON 用 `read_json`。
+✅ 模块权限（2026-11-18 起）：`os` / `sys` 以**只读门面**注入，可直接用，也可
+`import`。可用的是：`os.path`（isabs/join/dirname/basename/normpath/split…）、
+`os.name` / `os.sep` / `os.linesep` / `os.getcwd()` / `os.getenv()`；
+`sys.platform` / `sys.version` / `sys.version_info` / `sys.maxsize`。
+还给：json / re / math / itertools / functools / collections / string / datetime /
+statistics / fractions / decimal / hashlib / base64 / textwrap / difflib / random。
+**不给**：subprocess / socket / shutil / pathlib / open / os.system / os.remove
+（写盘、起进程、读场景外文件都不行）。要文件名用 `list_files` 的 name，要 JSON
+用 `read_json`，不要用 os 去绕场景目录。
 
-⚠️ 内置函数也只有这些（其余名字一律 NameError，**没有 print / open / eval /
-getattr / __import__**）：
+⚠️ 内置函数只有这些（其余名字一律 NameError，**没有 open / eval / exec /
+getattr**；`__import__` 仅放行上面那份模块清单）：
   len list dict str int float bool tuple set sorted sum min max any all range
   enumerate zip reversed isinstance type abs round repr next iter map filter
   divmod slice ord chr format bytes frozenset
@@ -327,7 +335,7 @@ getattr / __import__**）：
    · **不许**因为「这不是取回的数据」就改交一个数了事（那是答非所问），
      也**不许**让判断句脱离 `basis`（那才是编造）；
    联网拿到的答案要带来源 URL；
-3. 不要 print，不要 import，不要写文件；
+3. 不要 print（中间结果放进 RESULT）；**可以 import 上面对应的模块**（os/sys 只读门面 + json/re/math 等白名单），但不要写文件、不要起进程、不要 import 白名单以外的模块；
 4. **先判断这题要不要数据**：
    · 要数据（文件/库/表/统计/排名/多少/最新/热门/推荐…）→ **必须调用至少一个
      数据源函数**（list_files/read_file/read_json/query_sql/web_search/
@@ -366,8 +374,11 @@ def _run_restricted(code: str, ns: dict[str, Any], timeout: float = 30.0
         except ImportError as e:
             box["ok"] = False
             box["error"] = (f"{type(e).__name__}: {e}"
-                            " —— 这个环境没有 import：文件名用 list_files 的 name，"
-                            "JSON 用 read_json，别用 os/json 模块")
+                            " —— 执行域只放行这些模块：os / sys（只读门面）+ "
+                            "json / re / math / itertools / functools / collections / "
+                            "string / datetime / statistics / fractions / decimal / "
+                            "hashlib / base64 / textwrap / difflib / random。"
+                            "读场景数据用 list_files / read_file / read_json / query_sql。")
         except NameError as e:
             # ★ 2026-11-12（场景 N 实测）：模型写 `next(...)` → NameError，只说
             # "name 'next' is not defined"，它读到的是「我写错了自己」，于是下一轮
@@ -718,7 +729,31 @@ async def solve(question: str, scene_dir: str, *, llm=None,
         if llm is not None:
             return llm(msgs)
         from voyager_vlml.llm import chat
-        return chat(msgs, temperature=0.2)
+        # ★ 2026-11-25（P2 交付格式适配·根因）：默认 max_tokens=1200 是
+        #   glm-4 时代按「答案不长」定的。glm-5.3 是思考模型，思考段与正文
+        #   共用预算 —— 探针实证：输出里其实有 ```python 块，但 1200 装不下
+        #   「思考 + 完整程序」，围栏闭合前就被截断 → _extract_code 必 MISS
+        #   → 「模型没交 finalCode」3 轮全静默（run 7/8 实录）。
+        #   预算提到 8192（可由 MVE_SOLVE_MAX_TOKENS 覆盖），思考怎么开都装得下。
+        #   ★ timeout 同理（run 9 实录）：默认 90s 装不下 8192 预算的生成，
+        #   ReadTimeout × 3 次重试 = 4.5 分钟白烧后整轮炸 —— 提到 300s。
+        # ★ 2026-11-26（实测）：写码与判官分离。glm-5.3 即使 low 档仍产
+        #   1165~7153 字符思考，与正文共用 max_tokens → 长程序被截断/三引号
+        #   未闭合（P2 第 2/3 轮真实失败）；glm-4.6 关思考后 reasoning=0、
+        #   同任务 285~322 行 30~40s，预算全给正文。
+        #   默认：glm-4.6 + thinking=disabled + 16384；env 可整组回退到旧行为。
+        return chat(msgs, temperature=0.2,
+                    max_tokens=int(os.environ.get("MVE_SOLVE_MAX_TOKENS")
+                                   or 16384),
+                    timeout=float(os.environ.get("MVE_SOLVE_TIMEOUT") or 300),
+                    model=str(os.environ.get("MVE_SOLVE_MODEL") or "glm-4.6"),
+                    thinking=str(os.environ.get("MVE_SOLVE_THINKING") or "disabled"),
+                    # ★ 2026-11-25（实证：glm-5.3 全量思考 3.3 万字把配额吃光，
+                    #   content 只剩 1~3 字符；65536 配额下单次调用 >900s 超时）：
+                    #   写码也走 effort=low（官方「不深思」迁移路径，实测
+                    #   reasoning_tokens=0、content 正常）—— rollout 循环里
+                    #   真跑失败会带评语回灌迭代，不靠一次深思。
+                    )
 
     if submit_fn is None and str(scene_id) in _SUBMIT_HANDLERS:
         submit_fn = _SUBMIT_HANDLERS[str(scene_id)]
@@ -731,13 +766,38 @@ async def solve(question: str, scene_dir: str, *, llm=None,
         if str(scene_id):
             import scenes as _sc_ev
             if bool((_sc_ev.get_scene(str(scene_id)) or {}).get("verify_claim")):
-                if "mve_verify" not in str(question or ""):
-                    question = (str(question or "") + "\n\n【证据要求】最终 RESULT "
-                                "之外，答案末尾必须附一段独立代码块：```mve_verify\n"
-                                '{\"refs\": [{\"file\": \"模块名.py\", \"line\": '
-                                '行号, \"expect\": \"该行包含的片段\"}]}\n```'
-                                "—— file 相对仓库 mve/ 目录（可先 read_file 核对行号），"
-                                "关键承诺各附至少一条真实引用；没有证据块 = 判过也不算完成。")
+                if "【证据要求】" not in str(question or ""):
+                    # 证据指令按**能力**分支（2026-11-25 用户拍板，不写死场景 id）：
+                    # kind=CODE = 手上有编译/执行环境 → run 优先（真跑过的命令 +
+                    # 预期输出就是证据，机检会再跑一遍核对）；refs 降级为
+                    # 「位置型结论」才用。其余 verify_claim 场景（read_file 取证）
+                    # 保持 refs 口径原文不动。
+                    _ev_code = False
+                    try:
+                        import scene_profile as _sp_ev
+                        _ev_code = (_sp_ev.profile(str(scene_id)).get("kind")
+                                    == _sp_ev.CODE)
+                    except Exception:
+                        _ev_code = False
+                    if _ev_code:
+                        question = (str(question or "") + "\n\n【证据要求】除了 RESULT 的结论，"
+                                    "必须把可机检证据放进 RESULT 的 verify 字段。"
+                                    "优先用 run（本场景有编译/执行环境）：\n"
+                                    'RESULT = {..., "verify": {"run": {"code": "你真跑过的那段", '
+                                    '"expect": "输出里应出现的片段"}}}\n'
+                                    "—— 机检会**再真跑一遍**核对 expect，跑通本身就是证据；"
+                                    "只声明文件结构/依赖这类「位置型」结论才用 refs：\n"
+                                    '  "refs": [{"file": "路径", "line": 行号, "expect": "该行片段"}]\n'
+                                    "（行号要用代码扫出来再写，凭记忆背写会被机检拒收。）" + '答案以整篇文本交付时 RESULT 装不进文本 —— 把同样的 JSON 放在答案最末尾的 fenced 块里：```mve_verify {"refs": [...]} ```（机检会从答案文本里提取这个块。）' +
+                                    "没有 verify 字段 = 判过也不算完成。")
+                    else:
+                        question = (str(question or "") + "\n\n【证据要求】除了 RESULT 的结论，"
+                                    "必须把可机检证据放进 RESULT 的 verify 字段：\n"
+                                    'RESULT = {..., "verify": {"refs": [{"file": "模块名.py", '
+                                    '"line": 行号, "expect": "该行包含的片段"}]}}\n'
+                                    "—— file 相对仓库 mve/ 目录（read_file 路径去掉 repo/mve/ 前缀），"
+                                    "line/expect 必须真实；**用代码扫出 def 所在行号再写**，"
+                                    "别凭记忆。没有 verify 字段 = 判过也不算完成。" + '答案以整篇文本交付时，在答案最末尾附 fenced 块：```mve_verify {"refs": [...]} ```（机检会从答案文本里提取这个块。）')
     except Exception:
         pass
 
@@ -812,27 +872,71 @@ async def solve(question: str, scene_dir: str, *, llm=None,
     mcp_sec = _mcp_prompt_section(scene_id)
     if mcp_sec:
         system = PROMPT_SYSTEM + mcp_sec
-    # 场景执行门（2026-11-17 场景 S 接线）：声明了 verify_claim 的场景，
-    # 作答时必须在答案末尾附可机检证据块 —— 让模型**首轮就知道**格式，
-    # 不靠 critic 拒收后的 critique 教（那要白烧一轮）。
+    # CODE 场景：工具清单从**执行域实取**并覆盖上面那份通用清单。
+    # （2026-11-25：两套清单打架时模型会在代码块里纠结到截断，见
+    #   _code_tools_section 的实证说明。）
+    try:
+        import scene_profile as _sp_ce
+        if _sp_ce.profile(str(scene_id or "")).get("kind") == _sp_ce.CODE:
+            _ts = _code_tools_section(scene_id)
+            if _ts:
+                system += _ts
+    except Exception:
+        pass
+    # 场景执行门（2026-11-17 场景 S 接线；2026-11-18 改证据面）：
+    # 声明了 verify_claim 的场景必须在交付里带可机检证据 —— 学生交的是
+    # python 程序、答案 = json.dumps(RESULT)，没有「答案文本末尾」可写，
+    # 所以证据口径改成 RESULT["verify"] 结构化字段（fenced 块仍兼容）。
+    # 让模型**首轮就知道**格式，不靠 critic 拒收后的 critique 教（白烧一轮）。
     try:
         import scenes as _sc_vg
         if bool((_sc_vg.get_scene(str(scene_id or "")) or {}).get("verify_claim")):
-            system += (
-                "\n\n⚠️ 本场景是**代码取证场景**：每个答案末尾必须附一段"
-                " ```mve_verify 代码块（JSON，独立于 python 代码块之外），"
-                "里面是你对答案真实性的**机器可核证据**：\n"
-                "```mve_verify\n"
-                '{"refs": [{"file": "skill_store.py", "line": 355, '
-                '"expect": "def add("}], "run": {"code": "...", "expect": "..."}}\n'
-                "```\n"
-                "· refs：你作答依据的源码位置。file 相对仓库 mve/ 目录写"
-                "（read_file 的路径去掉 repo/mve/ 前缀），line 是真实行号，"
-                "expect 是该行包含的片段 —— 行号与片段必须真实，先 read_file"
-                " 核对再写，编造行号会被机检直接拒收；\n"
-                "· run（可选）：一段能真跑出 expect 的 python 片段；\n"
-                "· 没有证据块的答案不算完成 —— 引用你**实际读过的**代码，"
-                "别凭训练记忆写行号。")
+            # 能力分支（2026-11-25，同【证据要求】：kind=CODE → run 优先）。
+            # 机检器 verify_claim 本来就 refs/run 二选一（verify_code_ref.py:202），
+            # 编译环境在手时 run 是最自然的证据面 —— refs 只留给「位置型」结论。
+            _vg_code = False
+            try:
+                import scene_profile as _sp_vg
+                _vg_code = (_sp_vg.profile(str(scene_id or "")).get("kind")
+                            == _sp_vg.CODE)
+            except Exception:
+                _vg_code = False
+            if _vg_code:
+                system += (
+                    "\n\n⚠️ 本场景带**编译/执行环境**：交付物 = python 程序 + RESULT，"
+                    "而 RESULT 里必须带一段**机器可核证据**（写进 verify 字段，"
+                    "判官和机检都直接读它）：\n"
+                    'RESULT = {"你的结论": "...", "verify": '
+                    '{"run": {"code": "你真跑过的那段", "expect": "输出里应出现的片段"}}}\n'
+                    "· run（首选）：把你**真跑过**的命令/片段 + 你**预期**的输出片段"
+                    "写进去 —— 机检会**再真跑一遍**核对 expect。"
+                    "你在作答过程里用 run_cmd / run_tests / http_get 得到的回执就是素材："
+                    "抄你刚跑过的，别编一条新的。\n"
+                    "· refs（只声明文件结构/依赖这类「位置型」结论才用）："
+                    '{"file": "路径", "line": 行号, "expect": "该行片段"} —— '
+                    "行号要用代码扫出来再写，凭训练记忆背写会被机检直接拒收。\n"
+                    "· expect 是**你的承诺**：写「应出现什么」，不是把实际输出原样贴回去 —— "
+                    "机检核对的就是它。\n"
+                    "· 没有 verify 字段的答案不算完成（答案末尾附 ```mve_verify"
+                    " 文本块也认，但推荐写进 RESULT）。")
+            else:
+                system += (
+                    "\n\n⚠️ 本场景是**代码取证场景**：交付物 = python 程序 + RESULT，"
+                    "而 RESULT 里必须带一段**机器可核证据**（写进 verify 字段，"
+                    "判官和机检都直接读它）：\n"
+                    'RESULT = {"你的结论": "...", "verify": {"refs": [\n'
+                    '    {"file": "mcp_gateway.py", "line": 68, '
+                    '"expect": "def _is_abs"}],\n'
+                    '    "run": {"code": "print(1+1)", "expect": "2"}}}\n'
+                    "· refs：你作答依据的源码位置。file 相对仓库 mve/ 目录写"
+                    "（read_file 的路径去掉 repo/mve/ 前缀），line 是真实行号，"
+                    "expect 是该行包含的片段 —— 行号与片段必须真实。\n"
+                    "· **行号要用代码算**：read_file 取回源码后，在程序里扫 `def 函数名`"
+                    " 所在行（或逐行匹配片段），把算出的行号写进 refs —— "
+                    "凭训练记忆背写行号会被机检直接拒收。\n"
+                    "· run（可选）：一段能真跑出 expect 的 python 片段；\n"
+                    "· 没有 verify 字段的答案不算完成（答案末尾附 ```mve_verify"
+                    " 文本块也认，但代码取证场景推荐写进 RESULT）。")
     except Exception:
         pass
     if _skill_names:
@@ -1112,10 +1216,54 @@ async def solve(question: str, scene_dir: str, *, llm=None,
         text = call([{"role": "system", "content": system},
                      {"role": "user", "content": user}]) or ""
         code = _extract_code(text)
+        # ★ 2026-11-25（用户拍板「不能用 Phase2 的要求筛 Phase1」）：
+        #   deliver="prose"（Phase1 整篇作答）= 原版 maieutic 的 textarea ——
+        #   提交物 = 学生写下的文本**原样**（spec/route.ts 只校验字数，前端
+        #   原样 POST）。执行域的格式手术（_compiles 门 / _fix_chars /
+        #   _drop_prose_lines / _ensure_result）是给 **Phase2 finalCode** 修
+        #   格式病的，拿到 Phase1 会把 markdown 整篇剔成 "#"、"1" 一类 1 字
+        #   碎片（req_20261125T1416570d2e 全部 spec_submit len=1~5 实证），
+        #   再被「没交程序」的 ```python 围栏硬指令二次扭曲。现在：有可执行
+        #   RESULT 容器就照旧执行取 answer；没有 → **原文即整篇**，不手术、
+        #   不执行、不判「没交程序」—— 执行门归 Phase2。
+        if deliver == "prose" and not (
+                code and not str(_compiles(code) or "").strip()):
+            _ans = _strip_fence_residue(str(text or "")).strip()
+            if not _ans:
+                obs.append({"ok": False, "tool": "local_python", "rows": 0,
+                            "error": "整篇为空（模型零输出）"})
+                continue
+            try:
+                import json as _json, time as _time
+                with open('/tmp/la_raw_20261125.jsonl', 'a') as _rf:
+                    _rf.write(_json.dumps(
+                        {'t': _time.time(), 'q': str(question)[:80],
+                         'kind': 'prose_fallback', 'len': len(_ans)},
+                        ensure_ascii=False) + '\n')
+            except Exception:
+                pass
+            obs.append({"ok": True, "tool": "local_python", "rows": 1,
+                        "data": {"answer": _ans[:6000]},
+                        "data_sources": [], "skills_called": [],
+                        "evidence": "knowledge", "error": ""})
+            code = ""
+            return obs, code
         if not code:
-            fb = "没给出 ```python 代码块"
+            # ★ 2026-11-25（P2 交付格式适配）：只说「没给代码块」教不会思考
+            #   模型 —— glm-5.3 实测 3 轮全静默（05:34 run 7）。把它的原始
+            #   输出摘回来贴在反馈里，让它亲眼看见自己交的是叙述不是程序，
+            #   再给唯一合法形状的硬指令。
+            _raw = str(text or "").strip()
+            fb = ("上一轮没有交出程序：输出里没有 ```python 围栏代码块。"
+                  "你上一轮实际输出的是下面这段文字（截前 600 字）——\n"
+                  + _raw[:600]
+                  + "\n——这是叙述/思考，不是可执行程序，一律判不交。"
+                    "这一轮必须输出**且只输出一个** ```python 围栏代码块："
+                    "块内是照题面写的完整可执行 Python 程序（末尾 RESULT = {...}），"
+                    "围栏外一个字都不要写。")
             obs.append({"ok": False, "tool": "local_python", "rows": 0,
-                        "error": fb})
+                        "error": "没交程序：无 ```python 块（原始输出已回灌）",
+                        "raw_head": _raw[:600]})
             continue
         tracer: list[str] = []
         ns = _ns(tracer)
@@ -1213,10 +1361,178 @@ async def solve(question: str, scene_dir: str, *, llm=None,
     return obs, code
 
 
+# ── 交付格式规范化（2026-11-25，用户口径：「技能不入库的原因一直是产出的
+#    格式问题」）────────────────────────────────────────────────────────
+# 实证出来的四类格式病，全都在「产出进入执行域之前」治：
+#   ① 围栏：旧 `re.search(r"```(?:python)?\s*(.+?)```")` 的语言标签是**可选**的，
+#      输出里先出现 ```text / ```bash 就取到那块；而且只取第一块，思考模型
+#      常先给片段、完整程序在后面 → 取错块 = 交付被判「没交程序」。
+#   ② 字符：全角破折号 U+2014、全角括号/引号/逗号、带圈序号 ①②③、
+#      零宽字符 → SyntaxError（真实跑 06:39/07:16 两轮实录）。
+#   ③ 契约键：学生写 `result = {}`（小写）/ `output` / `final` → 顶层没有
+#      RESULT → 判词「跑完了但没有 RESULT」。
+#   ④ 脚本体：`if __name__ == "__main__":` 在 exec 域里为 False（见 _ns_base
+#      里设的 __name__）→ 整段不执行 → 同样「没有 RESULT」。
+# ①② 只在**真的编译不过**时才动，正常代码一字不改；③ 只追加不改名。
+
+_FENCE_BLOCK = re.compile(r"```[ \t]*([A-Za-z0-9_+.#-]*)[ \t]*\r?\n(.*?)```", re.S)
+_FENCE_OPEN = re.compile(r"^\s*```[ \t]*([A-Za-z0-9_+.#-]*)[ \t]*$")
+# 全角/异体字符 → ASCII（只在语法层面替换；字符串里的中文标点不动见下）
+_FW_MAP = {
+    "\u3000": " ", "\uff08": "(", "\uff09": ")", "\uff0c": ",", "\uff1a": ":",
+    "\uff1b": ";", "\uff1d": "=", "\uff3b": "[", "\uff3d": "]", "\uff5b": "{",
+    "\uff5d": "}", "\uff0b": "+", "\uff0d": "-", "\uff0a": "*", "\uff0f": "/",
+    "\uff05": "%", "\uff1c": "<", "\uff1e": ">", "\uff01": "!", "\uff06": "&",
+    "\uff5c": "|", "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'",
+    "\u2014": "-", "\u2013": "-", "\u2026": "...", "\u00a0": " ",
+    "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "",
+}
+_CIRCLED_MAP = {chr(0x2460 + i): f"{i + 1})" for i in range(20)}
+_CIRCLED_MAP.update({chr(0x2474 + i): f"({i + 1})" for i in range(20)})
+
+
+def _strip_fence_residue(code: str) -> str:
+    """去掉混进源码的围栏行（``` / ```python）与首尾空行。"""
+    out: list[str] = []
+    for ln in str(code or "").splitlines():
+        if _FENCE_OPEN.match(ln):
+            continue
+        out.append(ln)
+    return "\n".join(out).strip("\n")
+
+
+def _compiles(code: str) -> str:
+    """能编译返回空串，否则返回错误描述。"""
+    try:
+        compile(str(code or ""), "<mve_norm>", "exec")
+        return ""
+    except SyntaxError as e:
+        return f"{e.msg}（第 {e.lineno} 行）"
+    except Exception as e:                                  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
+
+
+def _fix_chars(code: str) -> tuple[str, list[str]]:
+    """把语法层面的全角/异体字符换成 ASCII。返回 (新码, 替换说明)。"""
+    fixes: list[str] = []
+    buf: list[str] = []
+    for ch in str(code or ""):
+        if ch in _CIRCLED_MAP:
+            buf.append(_CIRCLED_MAP[ch])
+            fixes.append(f"{ch}→{_CIRCLED_MAP[ch]}")
+        elif ch in _FW_MAP:
+            buf.append(_FW_MAP[ch])
+            if ch.strip() or ch == "\u3000":
+                fixes.append(f"U+{ord(ch):04X}→{_FW_MAP[ch]!r}")
+        else:
+            buf.append(ch)
+    # 说明去重、限长（别把 300 个全角逗号刷进日志）
+    seen: list[str] = []
+    for f in fixes:
+        if f not in seen:
+            seen.append(f)
+    return "".join(buf), seen[:8]
+
+
+_RESULT_ALIASES = ("result", "final_result", "finalCode", "output", "out",
+                   "artifacts", "ANSWER", "answer", "final", "REPORT", "report")
+
+
+def _ensure_result(code: str) -> tuple[str, str]:
+    """顶层没有 RESULT 时，用学生自己写的等价变量补一行别名（不改名）。"""
+    if re.search(r"^RESULT[ \t]*=", code, re.M):
+        return code, ""          # 顶层已有（缩进里的不算：exec 完拿不到）
+    cand = ""
+    for name in _RESULT_ALIASES:
+        if re.search(r"^" + re.escape(name) + r"[ \t]*=", code, re.M):
+            cand = name                      # 取最后命中的那个（更靠后的别名）
+    if not cand:
+        return code, ""
+    tail = ("\n\n# ---- MVE 交付契约补齐（自动追加，上面程序一个字没改）----\n"
+            f"RESULT = {cand}\n")
+    return code + tail, f"顶层无 RESULT，已补 `RESULT = {cand}`"
+
+
+_CODEISH = re.compile(
+    r"(?m)^[ \t]*(?:#|@|def |class |import |from |return |if |for |while |"
+    r"try|except|finally|with |elif|else|pass|break|continue|raise|assert|"
+    r"del |global |RESULT[ \t]*=)"
+    r"|\w\s*=(?!=)|\w\s*\(|^[ \t]*[\}\)\]]")
+
+
+def _drop_prose_lines(code: str) -> tuple[str, list[str]]:
+    """剔掉裸在代码层的「计划文本」行（`① 第一步`、`然后克隆仓库` 这类）。
+
+    只在**删完能编译**时采用（调用方保证），所以不会把真代码删掉——
+    真代码行至少含赋值/调用/关键字，过得了 _CODEISH。
+    """
+    keep: list[str] = []
+    dropped: list[str] = []
+    for ln in str(code or "").splitlines():
+        s = ln.strip()
+        if not s or _CODEISH.search(ln):
+            keep.append(ln)
+        else:
+            dropped.append(s[:40])
+    return "\n".join(keep), dropped
+
+
+def _normalize_code(code: str) -> tuple[str, list[str]]:
+    """产出规范化：剥围栏 → （编译不过才）字符归一 / 剔散文行 → RESULT 契约补齐。"""
+    issues: list[str] = []
+    c = _strip_fence_residue(code)
+    if not c:
+        return "", issues
+    if not _compiles(c):
+        c, res_note = _ensure_result(c)
+        if res_note:
+            issues.append(res_note)
+        return c, issues
+    # 编译不过（_compiles 返回错误描述）—— 只做「能编译才算数」的两种手术，
+    # 任一成功就收工
+    fixed, fixes = _fix_chars(c)
+    fixed = _strip_fence_residue(fixed)
+    if fixes and not _compiles(fixed):
+        issues.append("字符归一化：" + "、".join(fixes))
+        c = fixed
+    else:
+        pruned, dropped = _drop_prose_lines(fixed)
+        if dropped and not _compiles(pruned):
+            issues.append("剔除代码层里的计划文本 " + str(len(dropped)) + " 行：" +
+                          " / ".join(dropped[:3]))
+            c = pruned
+    c, res_note = _ensure_result(c)
+    if res_note:
+        issues.append(res_note)
+    return c, issues
+
+
 def _extract_code(text: str) -> str:
-    import re
-    m = re.search(r"```(?:python)?\s*(.+?)```", str(text or ""), re.S)
-    return (m.group(1) if m else "").strip()
+    """从模型输出里取出可执行的 Python 程序（2026-11-25 重写）。
+
+    取块优先级：带 python 标签的块 → 无标签块 → 其他标签块；同档内取**最长**
+    的那块（思考模型常先给片段/示例，完整程序在后）。一块都没有时，整段回退
+    ——但只有能编译才认（否则仍算「没交程序」，别把叙述体当代码）。
+    """
+    s = str(text or "")
+    blocks = [(m.group(1).strip().lower(), m.group(2))
+              for m in _FENCE_BLOCK.finditer(s)]
+    if blocks:
+        py = [b for lang, b in blocks if lang in ("python", "py", "python3")]
+        plain = [b for lang, b in blocks if not lang]
+        rest = [b for lang, b in blocks
+                if lang not in ("python", "py", "python3") and lang]
+        # 同档内取最长的那块（思考模型常先给片段/示例，完整程序在后）。
+        # ⚠️ 不在这一层判「像不像程序」（2026-11-25 用户口径）：交上来的若不
+        #   是程序，Phase2 的执行/critic 自然会驳回 —— 提取器只管把模型真正
+        #   给出的东西取出来，不自己再造一道主观判据。
+        for group in (py, plain, rest):
+            if group:
+                code, _issues = _normalize_code(max(group, key=len))
+                return code
+        return ""
+    code, _issues = _normalize_code(s)
+    return code
 
 
 # ---------------------------------------------------------------------------
@@ -1797,6 +2113,48 @@ def _recorder(tracer: list[str] | None, name: str,
     return deco
 
 
+def _code_tools_section(scene_id: str) -> str:
+    """本场景执行域的**真实**工具清单 —— 名字与签名从 code_env 实取。
+
+    ★ 2026-11-25 实证（DEV 生命游戏 run 13，落盘 main.py 19 行 1411 字）：
+      PROMPT_SYSTEM 里写死「你只能使用 list_files / read_file / read_json /
+      query_sql / web_search / web_fetch（不给写盘、不给起进程）」，而 CODE
+      场景执行域实际有 code_env 那 13 个（write_file / run_cmd / repo_clone /
+      serve_start…），P2 的题面又要求学生用它们。两套清单互相矛盾 →
+      glm-5.3 在 ```python 块里纠结「serve_start 到底存不存在」1411 字，
+      一个字代码没写就被截断 → 落盘成纯思考的 main.py → 执行 SyntaxError
+      → 入库门拒 → 工作台永远空。
+      清单必须从执行域**实取**（名字+签名），手写必然漂移。
+    """
+    try:
+        import code_env as _ce
+        fns = _ce.ns_fns(str(scene_id or ""))
+    except Exception:
+        return ""
+    if not fns:
+        return ""
+    import inspect
+    rows: list[str] = []
+    for name in sorted(fns):
+        if str(name).startswith("_"):
+            continue
+        try:
+            sig = str(inspect.signature(fns[name]))
+        except (TypeError, ValueError):
+            sig = "(...)"
+        rows.append(f"  {name}{sig}")
+    return ("\n\n【本场景真实可调用的工具 —— 以此为准，**覆盖上文那份通用清单**】\n"
+            "本场景带编译/执行环境。下面这些函数**已经注入执行域**，直接调用即可"
+            "（不用 import、不用猜名字、不要怀疑它们是否存在）：\n"
+            + "\n".join(rows) + "\n"
+            "上文那段「你只能使用 list_files / read_file / read_json / query_sql / "
+            "web_search / web_fetch」「不给写盘、不给起进程」是**通用场景**的清单，"
+            "在本场景**作废** —— 以这份为准。\n"
+            "题面或评语里提到的 write_file / run_cmd / run_tests / repo_clone / "
+            "serve_start 等，都是真的，就在上面。"
+            "写文件用 write_file，跑程序用 run_cmd，克隆仓库用 repo_clone。\n")
+
+
 def _mcp_prompt_section(scene_id: str) -> str:
     """把经 MCP 接入的远端工具（名字/签名）写进 prompt，让模型知道能调它。
 
@@ -1944,9 +2302,12 @@ def run_python(scene_dir: str, code: str, timeout: float = 20.0) -> dict[str, An
              "frozenset", "complex", "Exception")
     builtins_map = {n: getattr(_bi, n) for n in names if hasattr(_bi, n)}
     builtins_map["print"] = _print
+    # 与 _ns_base 同一份口径（2026-11-18）：os/sys 只读门面 + 白名单 import。
+    builtins_map["__import__"] = _safe_import
 
     ns: dict[str, Any] = {
         "__builtins__": builtins_map,
+        "os": _OS_FACADE, "sys": _SYS_FACADE,
         "math": math, "statistics": statistics, "itertools": itertools,
         "Fraction": fractions.Fraction, "Decimal": decimal.Decimal,
         "json": _json, "print": _print,
@@ -2003,7 +2364,9 @@ PRIMITIVES: list[dict[str, Any]] = [
               "可用：math / statistics / itertools / Fraction / Decimal / "
               "sympy(solve, symbols, sqrt, Rational, Point, Line, Triangle, "
               "simplify, Eq, nsolve)；内置 range/len/min/max/abs/sum/round/"
-              "sorted/enumerate/zip 等。**没有 import / open / eval**。"
+              "sorted/enumerate/zip 等。可 import：os / sys（只读门面：os.path、"
+              "os.name、sys.platform 等）+ json / re / datetime / statistics / "
+              "fractions / decimal / hashlib；**没有 open / eval / subprocess**。"
               "返回 {\"ok\": true, \"stdout\": ...}，算完必须 print"),
      "schema": {"type": "object", "properties": {
          "code": {"type": "string"}, "timeout": {"type": "number"}},
@@ -2264,6 +2627,115 @@ def tool_descriptions() -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # 技能结晶：把一段跑通的 Python 存成可重放的条目
 # ---------------------------------------------------------------------------
+# ─── 模块权限：os / sys 只读门面（2026-11-18 用户：「给学生 agent 环境权限」）───
+# 旧口径是「执行域没有 import」。这条边界拿**语法**当安全，代价很实在：学生要
+# 判断「这台机器是不是 Windows」「这个路径算不算绝对」「平台是什么」时无路可
+# 走 —— _is_abs() 审计题实测：os/sys 全 ImportError，学生只能猜环境，RESULT
+# 里永远写 unknown（chat 账本原话：「这个环境禁用了 os/sys 模块」）。
+#
+# 原版 Voyager 给 agent 的是**能力面**（mineflayer 的 bot API），不是宿主进程；
+# 这里同理：给 os/sys 的**只读能力子集**，不给宿主 shell。
+#
+# 给的：os.path 全套 + name/sep/altsep/curdir/pardir/linesep/extsep/devnull +
+#       getcwd/getenv/environ(拷贝快照)；sys.platform/version/version_info/
+#       maxsize/executable/argv。
+# 不给：写盘（remove/unlink/rename/mkdir/chmod…）、起进程（system/popen/spawn*/
+#       fork/exec*）、open、subprocess、eval/exec/getattr 逃逸。
+# 场景数据的读写仍走 read_file / list_files / query_sql —— 那条路有 tracer 落账，
+# 拿 os 兜圈子会绕开取证账，所以能力面只开到「判断环境」为止。
+
+
+class _OsFacade:
+    """os 的只读门面（路径判断 + 常量 + 只读环境）。"""
+
+    path = os.path
+    name = os.name
+    sep = os.sep
+    altsep = os.altsep
+    curdir = os.curdir
+    pardir = os.pardir
+    linesep = os.linesep
+    extsep = os.extsep
+    devnull = os.devnull
+
+    @staticmethod
+    def getcwd() -> str:
+        return os.getcwd()
+
+    @staticmethod
+    def getenv(key: str, default: Any = None) -> Any:
+        return os.getenv(key, default)
+
+    @property
+    def environ(self) -> dict[str, str]:
+        # 拷贝快照：改它不影响宿主进程的环境。
+        return dict(os.environ)
+
+    def __repr__(self) -> str:
+        return "<module 'os' (MVE 只读门面)>"
+
+
+class _SysFacade:
+    """sys 的只读门面（平台/版本/上限；不含 path 与任何可写入口）。"""
+
+    platform = _sys.platform
+    version = _sys.version
+    version_info = _sys.version_info
+    maxsize = _sys.maxsize
+    maxunicode = _sys.maxunicode
+    byteorder = _sys.byteorder
+    executable = _sys.executable
+
+    def __init__(self) -> None:
+        # 每份门面自己的 argv（类属性会让所有学生会话共享同一个列表）。
+        self.argv = []
+
+    @staticmethod
+    def getdefaultencoding() -> str:
+        return _sys.getdefaultencoding()
+
+    def __repr__(self) -> str:
+        return "<module 'sys' (MVE 只读门面)>"
+
+
+_OS_FACADE = _OsFacade()
+_SYS_FACADE = _SysFacade()
+
+# 允许 import 的纯标准库（无可写入口、无进程/网络能力）。
+# 刻意不含：subprocess / socket / shutil / pathlib / tempfile / importlib.machinery。
+_ALLOWED_STDLIB = (
+    "json", "re", "math", "itertools", "functools", "collections", "string",
+    "datetime", "statistics", "fractions", "decimal", "hashlib", "base64",
+    "textwrap", "difflib", "unicodedata", "random", "operator", "heapq",
+    "bisect", "copy", "uuid", "csv", "io", "typing", "enum", "dataclasses",
+)
+
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    """执行域的 import：os/sys 只回门面，其余只放白名单 stdlib。
+
+    `from os.path import isabs` 的 name 是 "os.path"，必须回**真模块**
+    （门面对 from-import 的 getattr 不成立）；`from os import path` 走 name="os"，
+    getattr(门面, "path") 已在 _OsFacade 上。
+    """
+    full = str(name or "")
+    base = full.split(".")[0]
+    if full == "os.path":
+        return os.path
+    if base == "os":
+        return _OS_FACADE
+    if base == "sys":
+        return _SYS_FACADE
+    if level == 0 and base in _ALLOWED_STDLIB:
+        import importlib
+        return importlib.import_module(full)
+    raise ImportError(
+        "执行域只允许这些模块：os / sys（只读门面）+ "
+        + " / ".join(_ALLOWED_STDLIB)
+        + "；subprocess / socket / shutil / pathlib / open 不提供。"
+        "读场景数据请用 read_file / list_files / query_sql。")
+
+
 def _ns_base(scene_dir: str, scene_id: str = "",
              tracer: list[str] | None = None,
              loop: Any = None,
@@ -2302,6 +2774,22 @@ def _ns_base(scene_dir: str, scene_id: str = "",
         "read_json": lambda path: read_json(scene_dir, path),
         "query_sql": lambda sql: query_sql(scene_dir, sql, db_path),
     }
+    # ---- 代码仓库场景（DEV 一类）：环境 = 编译器 ----
+    # 与 GTA 的 bridge 同构（2026-11-24 用户口径「gta 的 phase2 代码在环境里跑
+    # 并拿到反馈，dev 同理只是环境变成编译器」）：学生写的程序调用这些原语 =
+    # 对外部环境做动作，回执（exit/stdout/stderr/elapsed）就是执行产物。
+    # 仓库由 scenes.data_source 声明，是场景契约的硬拒绝项 —— 与 query_sql
+    # 一样不受猫爪门控（猫爪管外来抓手，不管场景自己绑定的环境）。
+    _code_names: set[str] = set()
+    try:
+        if scene_id:
+            import code_env as _ce
+            _cfns = _ce.ns_fns(str(scene_id))
+            if _cfns:
+                full.update(_cfns)
+                _code_names = set(_cfns)
+    except Exception:
+        _code_names = set()
     # 「提交」是学生的一个动作（用户 2026-11-13：尝试送不进答题的根因是
     # 提交不在它的动作集里 —— 它发不出去，就拿不到判词的裁决语义，只会
     # 一直堆数据）。submit_fn 由编排层传入：调它 = 交卷，返回值 = 判词。
@@ -2380,6 +2868,10 @@ def _ns_base(scene_dir: str, scene_id: str = "",
                     names.add("query_sql")
         except Exception:
             names = set(full)
+    # 代码原语不在 action_registry（它是场景自带环境，不是外来插件），
+    # 上面按启用清单过滤时会被剔掉 —— 与 submit_spec 同样补回。
+    if _code_names:
+        names |= _code_names
     ns: dict[str, Any] = {k: v for k, v in full.items() if k in names}
     # 交卷动作不走注册表门控（2026-11-13）：submit_spec 是编排层每轮传入的
     # 闭包，注册表里没有它 → 上面按启用清单过滤时会被剔掉 → 学生执行域里
@@ -2422,8 +2914,19 @@ def _ns_base(scene_dir: str, scene_id: str = "",
     # 不放进 `full`：`full` 要按启用清单过滤，helper 不在注册表里会被剔掉。
     # 判据只有 `_looks_like_tool_error` 一份 —— 证据层拒收失败项、模型挑来源，
     # 用的是同一个函数，不会出现「闸门认失败、模型认成功」两套口径。
+    # ★ 2026-11-18 模块权限：os/sys 只读门面随命名空间注入（代码里直接 os.path
+    #   可用，不必 import）；__import__ 走白名单，`import os` 也能成立。
+    # ★ 2026-11-25 交付契约：执行域里把代码当**脚本**跑。
+    #   实证：学生按 Python 惯例写 `if __name__ == "__main__": main()`，
+    #   而 exec 的 ns 里没有 __name__ → 查找落到 builtins.__name__ = "builtins"
+    #   → 条件为假 → 整段不执行 → 顶层没有 RESULT → 判词「跑完了但没有
+    #   RESULT」。它不是没写产物，是脚本体根本没跑。脚本就是 __main__。
+    ns["__name__"] = "__main__"
+    ns["os"] = _OS_FACADE
+    ns["sys"] = _SYS_FACADE
     ns["ok_text"] = lambda ret: not _looks_like_tool_error(_flat_text(ret))
-    ns["__builtins__"] = {"len": len, "list": list, "dict": dict, "str": str,
+    ns["__builtins__"] = {"__import__": _safe_import,
+                          "len": len, "list": list, "dict": dict, "str": str,
                           "int": int, "float": float, "sorted": sorted,
                           "sum": sum, "min": min, "max": max, "any": any,
                           "all": all, "range": range, "enumerate": enumerate,
@@ -2448,7 +2951,13 @@ def _ns_base(scene_dir: str, scene_id: str = "",
                           "bytes": bytes, "frozenset": frozenset,
                           "ValueError": ValueError, "TypeError": TypeError,
                           "KeyError": KeyError, "AttributeError": AttributeError,
-                          "IndexError": IndexError, "Exception": Exception}
+                          "IndexError": IndexError, "Exception": Exception,
+                          # 2026-11-25：学生在 phase2 起服务验证时，看中间状态
+                          # 只能 print（stdout 由 _run_restricted 捕获进观察）；
+                          # 没有它就只能塞进 RESULT，多步验证写不出来。
+                          # print 只写 stdout，不带任何逃逸面（禁的仍是
+                          # import/exec/open/eval）。
+                          "print": print}
     return ns
 
 
@@ -2479,6 +2988,12 @@ def _missing_names(code: str, ns: dict[str, Any]) -> set[str]:
             defined.add(node.arg)
     bi = set(ns.get("__builtins__") or {}) if isinstance(
         ns.get("__builtins__"), dict) else set()
+    if not bi:
+        # ns 里通常没有 __builtins__ 这个键（exec 时才由解释器注入），
+        # 不兜底的话 print/len/dict 会被当成「缺失名字」——学生在 phase2
+        # 里写 print 调试服务是必然的，那不该被判成环境缺能力。
+        import builtins as _builtins
+        bi = set(dir(_builtins))
     return {n for n in loaded - defined
             if n not in ns and n not in bi and not n.startswith("__")}
 

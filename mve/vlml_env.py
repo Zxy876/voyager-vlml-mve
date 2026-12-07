@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -97,11 +98,43 @@ if not Path(ACTIVE_DB_PATH).exists():
 if ACTIVE_DB_PATH:
     from vlml.db.manager import EventDatabase  # noqa: E402
 
+    from db_switch import is_sqlite as _is_sqlite  # noqa: E402
+
     _orig_db_init = EventDatabase.__init__
 
+    def _effective_db_path() -> str:
+        """当前该连哪个库：**跟场景走**。
+
+        2026-11-28：原先恒为 db_config.json 的 VLML 库 —— 于是在场景 O
+        （BIRD 60 表 sqlite）里，Voyager 的 query_sql、裁判的确定性层、
+        出题的参考 SQL 自检全都去查了 Valorant 的库，而且报的是"取数失败/无解"。
+        场景 A 的 profile 返回的就是当前 VLML 库，所以行为不变。
+        """
+        try:
+            import scene_profile
+            p = str(scene_profile.profile().get("db_path") or "")
+            if p:
+                return p
+        except Exception:
+            pass
+        return ACTIVE_DB_PATH
+
+    # 方言适配层抽到 db_compat.py（2026-11-28，db_observation 同用）
+    from db_compat import SqliteDuckCompat as _SqliteDuckCompat
+
     def _patched_db_init(self, db_path=None, read_only=False):  # type: ignore[no-untyped-def]
-        # 显式传了 db_path 的照原样走；没传的换成本项目配置的库
-        _orig_db_init(self, db_path or ACTIVE_DB_PATH, read_only=read_only)
+        # 显式传了 db_path 的照原样走；没传的换成本场景的库
+        path = db_path or _effective_db_path()
+        if not db_path and _is_sqlite(path):
+            # 原生 SQLite 场景库：同一个 .conn 接口，换驱动 + 方言适配。
+            # 只读打开（学习不写别人的库），不建 schema。
+            import sqlite3
+            self.db_path = path
+            self.read_only = read_only
+            self.conn = _SqliteDuckCompat(
+                sqlite3.connect(f"file:{path}?mode=ro", uri=True))
+            return
+        _orig_db_init(self, path, read_only=read_only)
 
     EventDatabase.__init__ = _patched_db_init  # type: ignore[assignment]
 

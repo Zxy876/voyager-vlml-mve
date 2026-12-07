@@ -31,7 +31,7 @@ load_env()
 
 API_KEY = os.getenv("ZHIPU_API_KEY", "")
 BASE_URL = os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")
-MODEL = os.getenv("ZHIPU_MODEL", "glm-4-flash")
+MODEL = os.getenv("ZHIPU_MODEL", "glm-4.5-flash")
 
 
 class LLMError(RuntimeError):
@@ -48,6 +48,7 @@ def chat(
     retries: int = 3,
     thinking: dict | None = None,
     response_format: dict | None = None,
+    reasoning_effort: str = "",
 ) -> str:
     """带退避重试的 chat。
 
@@ -76,7 +77,25 @@ def chat(
     body: dict = {"model": model or MODEL, "messages": messages,
                   "temperature": temperature, "max_tokens": max_tokens}
     if isinstance(thinking, dict) and thinking:
-        body["thinking"] = thinking
+        # ★ glm-5.3 系兼容（2026-11-25）：始终思考，thinking.type 只收
+        #   "enabled" —— disabled 直接 HTTP 400（code 1210「请使用 low、
+        #   high 或 max」），出题器/讲解员/chat 判定全部打挂。
+        #   关思考的官方迁移路径 = enabled + reasoning_effort:"low"
+        #   （实测 content 正常返回、reasoning_tokens=0 —— 语义等价
+        #   「这一单不深思」）。其余模型行为不变。
+        if (str(body.get("model") or "").lower().startswith("glm-5.3")
+                and str(thinking.get("type")) == "disabled"):
+            body["thinking"] = {"type": "enabled"}
+            body["reasoning_effort"] = "low"
+        else:
+            body["thinking"] = thinking
+        # ★ 2026-11-25：显式 reasoning_effort 透传（glm-5.3 专属语义）。
+        #   glm-5.3 全量思考可产出 3 万+字符思考段，与正文共用 max_tokens
+        #   ——16000 配额也被吃光，content 只剩 "{"（gate_raw.log 19:35-19:52
+        #   六连实证，intent-diff 三次重试全灭）。调用方显式给 effort 才有救。
+        if (reasoning_effort
+                and str(body.get("model") or "").lower().startswith("glm-5.3")):
+            body["reasoning_effort"] = reasoning_effort
     if isinstance(response_format, dict) and response_format:
         body["response_format"] = response_format
 

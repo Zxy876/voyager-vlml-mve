@@ -213,8 +213,9 @@ def check_task_success(task: str, context: str, result: dict[str, Any], *,
 
     `scene_id` = 场景执行门（2026-11-17 用户拍板「执行门就用它自己（权限全开）
     去探索」的机检判据侧）：scenes.json 声明了 `verify_claim: true` 的场景
-    （S「MVE 学 MVE」），LLM 判过 ≠ 闭合 —— 答案必须附 ```mve_verify``` 证据块
-    （file:line 引用 + 可选真跑）且过 `verify_code_ref.verify_claim` 机检。
+    （S「MVE 学 MVE」），LLM 判过 ≠ 闭合 —— 交付里必须有**可机检证据**
+    （`RESULT["verify"]` 结构化字段，或答案末尾的 ```mve_verify``` 文本块；
+    file:line 引用 + 可选真跑），且过 `verify_code_ref.verify_claim` 机检。
     ground truth = AST/grep/解释器，**不过 LLM**（与冻结版 DuckDB 判据同构）。
     不传（默认 ""）→ 行为与从前完全一致，其它场景零影响。
     """
@@ -227,12 +228,12 @@ def check_task_success(task: str, context: str, result: dict[str, Any], *,
         if not _ok2:
             success = False
             critique = ("证据机检未过：" + _why2 +
-                        "｜请在答案末尾附一段 ```mve_verify 代码块（JSON）："
-                        '{"refs": [{"file": "模块名.py", "line": 行号, '
-                        '"expect": "该行包含的片段"}], "run": {"code": "…", '
-                        '"expect": "…"}} —— file 相对仓库 mve/ 目录写（如 '
-                        '"skill_store.py"），行号与片段必须真实存在（可先 '
-                        'read_file 核对），run 可选但必须真跑得出 expect')[:400]
+                        "｜把证据放进 RESULT 的 verify 字段："
+                        'RESULT = {..., "verify": {"refs": [{"file": '
+                        '"模块名.py", "line": 行号, "expect": "该行包含的片段"}], '
+                        '"run": {"code": "…", "expect": "…"}}} —— file 相对仓库 '
+                        'mve/ 目录写，line/expect 必须真实；用代码扫出 def 行号'
+                        '再写（也可在答案末尾附 ```mve_verify``` 块）')[:400]
     try:
         from reward import compute_r
         result["r"] = compute_r(result, success, has_env)
@@ -262,24 +263,38 @@ def _verify_claim_gate(scene_id: str, result: dict[str, Any]) -> tuple[bool, str
         if isinstance(o, dict):
             texts.append(str(o.get("text") or o.get("answer") or ""))
     blob = "\n".join(texts)
+    import json as _json
     m = re.search(r"```mve_verify\s*(.*?)\s*```", blob, re.S)
-    if not m:
+    claim = None
+    if m:
+        try:
+            claim = _json.loads(m.group(1))
+        except Exception as e:
+            return False, f"mve_verify 块不是合法 JSON：{type(e).__name__}: {e}"
+    if claim is None:
+        # 结构化证据面（2026-11-18）：学生交的是程序，答案 = json.dumps(RESULT)，
+        # 没有「答案文本末尾」可写 —— 证据放在 RESULT["verify"] 里，由
+        # learn_orchestrate._verify_claim_from_obs 从原始观察提出来挂这里。
+        _sc = result.get("_verify_claim")
+        if isinstance(_sc, dict):
+            claim = _sc
+    if claim is None:
         try:
             print(f"  · [gate-debug] blob={len(blob)}字 "
                   f"含mve_verify字样={'mve_verify' in blob}｜"
                   f"尾部160: {blob[-160:]!r}", flush=True)
         except Exception:
             pass
-        return False, ("答案里没有 ```mve_verify``` 证据块 —— 判词说得再具体，"
-                       "没有可机检的 file:line 引用就不算学会")
+        return False, ("答案里没有可机检证据 —— 把引用放进 RESULT['verify']："
+                       '{"refs": [{"file": "模块名.py", "line": 行号, '
+                       '"expect": "该行包含的片段"}]}（或在答案末尾附 '
+                       "```mve_verify``` 块）—— 没有可核对的 file:line 就不算学会")
     try:
-        import json as _json
-        claim = _json.loads(m.group(1))
-    except Exception as e:
-        return False, f"mve_verify 块不是合法 JSON：{type(e).__name__}: {e}"
-    try:
-        from verify_code_ref import verify_claim
-        vr = verify_claim(claim if isinstance(claim, dict) else {})
+        from verify_code_ref import verify_claim, _repo_root
+        # 仓库根按**这个场景**取（2026-11-24）：S 是模块目录，DEV 是靶场仓库根，
+        # 不能让机检永远对着默认场景那份仓库判。
+        vr = verify_claim(claim if isinstance(claim, dict) else {},
+                          repo=_repo_root(str(scene_id or "")))
     except Exception as e:
         return False, f"机检器异常：{type(e).__name__}: {e}"
     return bool(vr.get("ok")), str(vr.get("reason") or "")

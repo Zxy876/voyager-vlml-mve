@@ -12,6 +12,8 @@
     · `emergent_gaps`（清单外的发现）**不阻塞闭合** —— 配置清单满足即 passed。
     · 严格口径：提到主题 ≠ 做出承诺（"处理空输入" 不算，"空输入返回 0" 才算）。
     · 问题数量上限 3 条：critic 不该干太多活，也不该把学生/助手淹死。
+    · `spec-examiner.ts:24-53` 的 REASONING-FRAME-FIRST + FRAME-RELATIVE
+      SPEC CLARITY —— 判官先判框架再定"答到"口径（见 GATE_SYSTEM 内注释）。
 
 MVE 同构映射
 ------------
@@ -39,6 +41,24 @@ GATE_SYSTEM = """你是产婆术（Maieutic）的**闸门检查员**。一个助
 
 你只做这一件事 —— 不要评价答案写得好不好、结构漂不漂亮、有没有多余内容，
 也不要总结、不要改写、不要给答案。
+
+推理框架优先（REASONING-FRAME-FIRST，原版 spec-examiner.ts:24-39）：
+写追问之前，先在心里做一步（这一步不要输出）——从它交上来的回答、之前的
+迭代、以及维度清单，推断它当前处在哪个推理框架。常见的框架有：初学者实现
+框架、产品行为框架、系统架构框架、运行时语义框架、元方法论框架。
+写追问时尊重它当前的框架：不要把处在系统/运行时/元框架的助手，拉回到初学者
+实现细节的问题上去问 —— 除非那条实现细节正是当前框架的关键阻塞点。
+
+框架相对的"答到"口径（FRAME-RELATIVE SPEC CLARITY，原版 :41-53）：
+把"回答是否清晰/答到"当作相对框架的事来判：
+- 初学者实现框架：输入/输出/边界情况/测试是核心。
+- 产品行为框架：用户旅程、可见反馈、失败恢复、验收路径是核心。
+- 系统架构框架：组件、边界、权责、失败路径、状态契约是核心。
+- 运行时语义框架：执行身份、状态转换规则、中断/恢复一致性、变更语义、
+  验证闸门、偏差处理是核心。
+- 元方法论框架：过程不变量、验证策略、决策判据是核心。
+一条承诺只有在它所属框架里落到这些核心项上，才算"具体、可核对"；别拿
+初学者实现的尺子去量一个架构判断，也别反过来。
 
 判定口径：
 - 一条维度被"答到" = 答案里有**具体的、可核对的内容**在回应它。
@@ -165,6 +185,14 @@ def _default_llm(messages: list[dict[str, str]]) -> str:
     kw: dict[str, Any] = {"temperature": 0, "model": model, "max_tokens": 1500}
     if _no_think:
         kw["thinking"] = {"type": "disabled"}
+    if model.lower().startswith("deepseek"):
+        # 2026-11-30 用户拍板：判官换 DeepSeek（同一把智谱 key 在 bigmodel 上调
+        # deepseek-v3，只差充值，1113 报错即余额信号而非模型不存在）。DeepSeek
+        # 系列不认智谱的 thinking 参数；r1 是思维链模型，思考段与正文共用
+        # max_tokens（同 glm-4.6 的坑，见上），抬高预算防 content 被吃空。
+        kw.pop("thinking", None)
+        if "r1" in model.lower():
+            kw["max_tokens"] = 6000
     try:
         from llm_client import chat as _chat          # 面板/场景学习进程
     except Exception:

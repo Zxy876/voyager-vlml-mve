@@ -29,6 +29,21 @@ from pathlib import Path
 from typing import Any
 
 
+def _is_sqlite(path: str) -> bool:
+    """场景库是不是 SQLite（按文件头判，见 db_switch.is_sqlite 的注释）。"""
+    try:
+        import db_switch
+        if hasattr(db_switch, "is_sqlite"):
+            return bool(db_switch.is_sqlite(path))
+    except Exception:
+        pass
+    try:
+        with open(str(path), "rb") as fh:
+            return fh.read(16) == b"SQLite format 3\x00"
+    except Exception:
+        return False
+
+
 class SceneDBEnv:
     """把「某个场景自己的 duckdb」包成 Voyager 能用的最小环境。"""
 
@@ -41,6 +56,21 @@ class SceneDBEnv:
 
     # ---------- 执行 ----------
     def _run(self, sql: str) -> dict[str, Any]:
+        if _is_sqlite(self.db_path):
+            # SQLite 场景库（BIRD/Spider 原生格式）：只读 URI 打开，
+            # 观测形状与 duckdb 分支完全一致（columns/rows/row_count）。
+            import sqlite3
+            con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            try:
+                cur = con.execute(sql)
+                cols = [d[0] for d in (cur.description or [])]
+                rows = cur.fetchall()
+                return {"columns": cols, "rows": rows, "row_count": len(rows)}
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
         import duckdb
         con = duckdb.connect(self.db_path, read_only=True)
         try:
@@ -84,6 +114,23 @@ class SceneDBEnv:
 
     # ---------- schema 渲染 ----------
     def _schema_rows(self) -> list[tuple]:
+        if _is_sqlite(self.db_path):
+            import sqlite3
+            con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            try:
+                _out = []
+                tabs = [r[0] for r in con.execute(
+                    "select name from sqlite_master where type='table' "
+                    "and name not like 'sqlite_%'").fetchall()]
+                for t in sorted(tabs):
+                    for r in con.execute(f'PRAGMA table_info("{t}")').fetchall():
+                        _out.append((t, r[1], r[2] or ""))
+                return _out
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
         import duckdb
         con = duckdb.connect(self.db_path, read_only=True)
         try:

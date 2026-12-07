@@ -28,7 +28,24 @@ import local_agent as _la
 
 # ───────────────────────── 场景 ─────────────────────────
 def _scene_dir(scene: str) -> str:
+    """场景执行域根 —— 以 scenes.json 的 data_source 为准。
+
+    ★ 2026-11-25 实证：这里原来只写死查 `/root/mve/scene_data/<S>`，
+      DEV 的 data_source 是 `/root/mve-dev/range` → 两个候选都不存在 →
+      返回 "" → run_code 的沙箱根落到**进程 cwd**（/root/mve-gta/mve）→
+      学生代码里每个相对路径都被判「不在场景目录内」：
+        PermissionError: 路径不在场景目录内：/root/mve-gta/mve/life-game
+      入库门于是永远拒收，而 log 的判词却是「没有 RESULT」—— 账面和事实两套。
+      配置里已经写了执行域根，就不要在这里再猜一次。
+    """
     import os
+    try:
+        import scenes as _sc
+        d = str((_sc.get_scene(scene) or {}).get("data_source") or "")
+        if d and os.path.isdir(d):
+            return d
+    except Exception:
+        pass
     for p in (f"/root/mve/scene_data/{scene}", f"/root/mve/mve/scene_data/{scene}"):
         if os.path.isdir(p):
             return p

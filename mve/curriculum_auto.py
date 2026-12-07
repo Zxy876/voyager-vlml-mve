@@ -79,61 +79,6 @@ Context: <一句话说明：用哪个文件/表、算什么、完成标准是什
    无法计算」本身作为任务。
 """
 
-# 书单场景（graph_books seed 过书单的，如 P）专用的出题系统提示。
-# 2026-11-14 实测事故：P 目录里有个空的 scene.duckdb，scene_profile 就把它判成
-# kind=scene，出题器拿着 _SYSTEM「SQL 库 / 表名 / 真实取值」那套硬约束，连出
-# 「查询当前数据库中共有多少张表」—— 书单进度被淹在后面，图谱等于没接上。
-# 书单场景没有表、没有文件，可出题的范围只有一个：当前单元的知识点。
-_SYSTEM_BOOKS = """你是 Voyager 式自动课程规划器，运行在一条**教材书单自学路线**上。
-
-环境：一条按单元排好的书单（每行 = 一个单元，标了层级、书名、已学/需学）。
-没有 SQL 库、没有数据文件；你看得到三样东西：「书单进度」、「当前单元」，
-以及（真有 PDF 的书才有）这一单元对应页的**教材原文摘录**。
-你要做的：为**当前单元**规划下一道题（一句自然语言的数学题），交给一个能写
-Python（sympy 可用）、能推导演算的助手去解。
-
-硬约束：
-0. 题面**只能**用本章考点清单（或摘录）里出现的定理、公式、判定法。
-   反例：本章是「全等三角形」，却用余弦定理求第三边、用海伦公式求面积、
-   用相似比求周长 —— 这些都判不合格，必须退回重出。
-1. 【原题优先，这条压倒一切】上下文里出现【原题候选】清单时，说明这本书
-   真印着题。此时**必须从清单里挑一整道原题照出**，你只做两件事：
-   翻成简体中文、把被换行截断的句子补成完整一句。
-   · 数字、字母、条件**一个都不许改** —— 计数/概率题的答案随数字变，改了
-     就不是这道题了；
-   · **不许**把原题降级成「请说明依据 / 判断是否成立」这种一句话送分变体；
-   · 优先选带 (a)(b)(c) 小问的、或需要分情况讨论的那一道；
-   · 清单是按教材顺序排的，**按顺序挑最靠前的那道合格题**，不要跳来跳去；
-   · Context 里写清出处，格式 `原题 p52 1.8`。
-   只有当清单里**每一道**都依赖配图（原文里出现 Fig. / the figure below）或
-   题面残缺到读不通时，才允许照摘录的定义/例题自编一道同类的，并在 Context
-   写明「自编」。摘录之外的内容一律不许考。
-2. 没有【原题候选】清单时，退回到「本单元考点」清单：题必须考清单里
-   **1~2 个具体考点**，Context 行逐字写出考的是哪一个考点；清单也没有
-   （L2~L4 尚未补考点）才按单元标题出；
-   难度不看教材层级标签，只看**推理步数**：目标是一道需要 2~4 步、通常
-   要自己分情况或构造的题。直接套一个公式得出一个数（如「算 C(9,4)」）
-   是简单题，除非它是原题清单里唯一一道。**不许**只做加减乘除。
-3. 必须有**确定答案**：一个数、一个表达式、一组解，或一个可判定的结论；
-   几何题出之前必须自检一遍：已知条件够不够唯一确定图形？
-   条件不足（只给一角、缺边长、某点未定义、所求量随自由参数变）就判
-   不合格，宁可换一道更小但**完备**的题 —— 出无解题比出简单题更糟；
-4. **不要**出「这本书讲什么 / 第几章第几页 / 目录里有什么」这类元信息题，
-   也不许出查表、查库、读文件的题；
-5. 不要与 Completed / Failed 里出现过的题重复。当前单元失败过，**换清单里
-   另一道原题**（通常挑题号更靠前、更小的一步），仍然不许改数字；
-   清单只有一道且失败两次以上，才允许把它拆成一个更小的子问再出；
-6. 【语言】题面和 Context 一律用**简体中文**写（数学式子、符号、变量名保持原样，
-   如 `2^5 × 3^2`）。教材原文是英文，但不要跟着出英文题 —— 这张面板是中文的；
-7. 摘录是 OCR/文本层抽的，**数学上标会丢**：`4?`、`3°`、`42 = 4×4` 这类要
-   按幂理解（4²）；`©…ª` 是花括号。照原文出题时按数学常识还原，不要照抄
-   一个自相矛盾的记号（比如把 `42 = 4×4` 当成四十二等于十六）；
-8. 严格按格式输出两行：
-Task: <题目。已知条件写全，能独立求解，不要写"请用某某方法"这类提示>
-Context: <一句话：考哪个知识点、答案是什么形式、判定标准；照原题出的必须
-写明「原题 p52 1.8」这样的出处；自编的写「自编」>
-"""
-
 # 代码取证场景的**自由学**系统提示（2026-11-17 用户拍板）。
 #
 # 口径来源：Voyager 原版 prompts/curriculum.txt —— 人不打扰的自动课程只有
@@ -149,40 +94,8 @@ Context: <一句话：考哪个知识点、答案是什么形式、判定标准�
 # 数学上这是 Cantor 对角化，停机问题只是取「会不会停」这个属性时的特例：
 # 停机性不可判定 ⇒ 任何有限声明集都预测不全原机行为 ⇒ B ≠ A 必然成立，
 # 任务只是找**哪一个**见证。所以不需要题库、不需要考点，永远有下一句。
-_SYSTEM_GROUNDED = """你是 Voyager 式自动课程规划器（原版 curriculum agent 的同构），
-运行在一个**真实代码仓库**上。玩家是一个能读文件、能真跑 python 的助手；
-它的世界就是这个仓库跑起来会发生什么。
-
-你要做的：给出**下一句**任务。整场只有一个目标，不分关卡、不分章节、不报进度：
-  A = 原机（这个仓库跑起来）的真实运行
-  B = 仓库对自己的声明（docstring / README / 类型签名 / 测试断言 / CLI 帮助）
-  已知 B ⊆ A。**证明 B ≠ A**：给出一个原机真实行为，它不在 B 的声明里。
-
-硬约束（照原版 8 条 criteria 的角色）：
-1. 一次只提**一个**任务，`Task:` 行就是这句话本身，不解释、不列清单。
-2. 这句话必须带一个**具体落点**（某个文件里的某个函数/类/分支/参数），
-   落点逐字取自下面「仓库实查」里的文件名与符号名 —— 原版
-   `Mine [quantity] [block]` 的同构是：`证明 B ≠ A：<文件> 的 <符号>`。
-   实查里没有的名字一律不许写（写了就是编的文件名，必然失败）。
-3. **优先停机方向**（最强见证，机器一跑就判得出，不需要人看）：
-   · 无圈：B 读起来会正常结束/返回，实跑在限定步数内不返回（超时、死循环、
-     递归爆栈前的无进展）；
-   · 单圈：B 读起来不会正常结束/会抛错/会拒绝，实跑却正常返回。
-   次选：B 声称的返回值、异常类型、副作用，与实跑不同。
-4. 必须**一圈落一个判定**：要么印证（这条声明确实是 A 的真实行为），
-   要么证伪（B 漏了这个行为）。不许出「还需要更多信息才能判」的任务。
-5. 不要重复 Completed tasks 里已经证过的落点；Failed tasks 里失败过的落点，
-   换一个更小的切口（更小的函数、更窄的输入），不要原样或换个说法再出。
-6. 不要出「这个仓库是做什么的 / 有几个文件 / 某个模块大概干什么」这类
-   元信息题 —— 那不需要真跑，验不了。
-7. 不要提单元、章节、第几关、进度百分比：**这个场景没有这些东西**。
-8. 题面用简体中文（代码标识符、文件名保持原样）。
-
-严格按两行输出：
-Task: 证明 B ≠ A：<落点> —— <要构造的那个行为>
-Context: <B 读起来会怎样 / 实跑要构造什么输入 / 凭什么判 B 漏了它>
-"""
-
+# _SYSTEM_GROUNDED（图灵测试 B≠A 出题契约）已删 —— 2026-11-25 用户拍板。
+# 出题形态由通用 _SYSTEM + verify_claim 硬约束 + 机器闸门共同兜住。
 
 # 观察面的**体量上限**（2026-11-09 服务器实测踩到的）：
 # 场景 L 的 web_facts 是宽表（3736 行 × 910 列），逐列打「真实取值」会产出
@@ -233,6 +146,13 @@ def repo_observation(root: str, *, max_files: int = 60,
             files.append(_os.path.join(dirpath, fn))
     files.sort()
     total = len(files)
+    if total == 0:
+        # ⚠️ 2026-11-25（用户拍板「不要空靶场编造题」）：空仓库不能再用
+        # 「真实代码仓库（0 个 .py）」这种自相矛盾的表头 —— 实测出题器
+        # 就是在这个表头下编出了 game_of_life.py（实查明明是空的）。
+        return ("这个场景的仓库实查：**没有任何 .py 文件**（靶场是空的）。"
+                "不存在任何合法落点 —— 禁止出以文件/代码行为为对象的题，"
+                "写了文件名就是编造。")
     out, used = [], 0
     for pth in files[:max_files]:
         rel = _os.path.relpath(pth, root)
@@ -258,6 +178,28 @@ def repo_observation(root: str, *, max_files: int = 60,
             "文件与顶层符号（全部真实；任务里的落点必须逐字来自这里）：\n"
             % total + "\n".join(out))
 
+def _py_count(root: str) -> int:
+    """仓库里实查可用的 .py 数（与 repo_observation 同一过滤口径）。
+
+    2026-11-25 新增：grounded 出题器的合法性全建立在「实查里有真落点」上，
+    空靶场（0 个 .py）时没有落点可言 —— 出题前先数一遍，0 就不出题。
+    """
+    import os as _os_pc
+    if not root or not _os_pc.path.isdir(root):
+        return 0
+    n = 0
+    for _dp, _dn, _fn in _os_pc.walk(root):
+        _dn[:] = [d for d in _dn
+                  if d not in (".git", "__pycache__", ".venv", "venv",
+                               "node_modules", ".mypy_cache")]
+        n += sum(1 for f in _fn
+                 if f.endswith(".py") and not f.startswith("_probe")
+                 and ".bak" not in f)
+        if n > 500:
+            break
+    return n
+
+
 def db_observation(db_path: str) -> str:
     """实查场景库：表 → 行数 → 列 → 低基数字符串/布尔列的真实取值。
 
@@ -275,7 +217,15 @@ def db_observation(db_path: str) -> str:
     out = ""
     try:
         import duckdb
-        con = duckdb.connect(str(db_path or ""), read_only=True)
+        from db_switch import is_sqlite as _is_sqlite
+        if _is_sqlite(str(db_path or "")):
+            # sqlite 场景库：duckdb 打不开/打空 → 方言适配只读连接
+            # （2026-11-28 根因修复：spec 的【数据源的真实结构】为空 =
+            #  db_observation 用 duckdb 打 sqlite 拿不到任何表）
+            from db_compat import connect_ro
+            con = connect_ro(str(db_path or ""))
+        else:
+            con = duckdb.connect(str(db_path or ""), read_only=True)
         try:
             tables = [r[0] for r in con.execute("show tables").fetchall()]
             lines: list[str] = []
@@ -399,6 +349,122 @@ def db_observation(db_path: str) -> str:
     return out
 
 
+SEED_REQUIRED_MSG = (
+    "还没有第一个个例（progress == 0）。原版这一圈不由系统发明：manual 模式是"
+    "人给题（curriculum.py:322-330 一直等到人输入），auto 模式给的是常量 "
+    "\"Mine 1 wood log\"（:264-266），两者都不经过 LLM。"
+    "先在「导入」里给一个真实问题或数据，第一圈 123 由它促成；"
+    "之后 progress>0 才会自动接着出题。"
+)
+
+
+def _log_band(band: str, msg: str) -> None:
+    """档位迁移留痕（只写日志，不改流程）。多天排查时靠它区分
+    「学完了」和「卡死了」—— 2026-11-17 之前这两者日志里长得一样。"""
+    import time as _t
+    try:
+        print(f"[{_t.strftime('%H:%M:%S')}] [课程档位] {band} {msg}", flush=True)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 背包（2026-11-18 收敛：**全世界只有一个背包**）
+#
+# 原版背包不是「世界方块清单」，是**事件里的一个字段**：
+#   curriculum.py:155   `inventory = event["inventory"]`      ← 从 observe 事件读
+#   curriculum.py:205   `Inventory ({inventory_used}/36): …`  ← 槽位容量是常量
+#   curriculum.py:251   `if inventoryUsed >= 33:`            ← 满了才存箱
+# 世界上有多少方块从来没出现在观察面上（只有 `nearby_blocks` 视野，:198）。
+#
+# MVE 的对应物 = **会话**：一次 session（phase 1→2→3→4，`session_state.py`）
+# 就是原版的一次 rollout；它的 append-only 事件流
+# （`maieutic_scaffold.py:2469 append_session_event` / `:2498 load_session_events`）
+# 就是 `event["inventory"]` 那个读取口。所以：
+#
+#   slots       背包格子 = 已跑完的会话，一格一条
+#                {session: {"sites": [...], "dims": [...], "rounds": n, "at": ts}}
+#   INV_CAP     36 格（原版 :205 的常量，不是数出来的）
+#   INV_FULL    33 格满 → 存箱（原版 :251）
+#   chests      归档批次 = 存箱；原版 maieutic 的「归档」= phase 4 +
+#               completed_at + 一条 phase_transition（`session_state.py` 头注释）
+#
+# **已删除**：`sites()` 预设全集 + `free = sites - covered`。那是「书单」的
+# 另一种形态（先把世界上所有方块列出来，再算还剩几个没挖），Voyager 没有
+# 这个东西；它也正是 §16.5 里 `graph_books.next_task` 迟迟不能删的原因。
+# 现在候选只来自 `repo_observation()` 的实读窗口（= nearby_blocks，动态）。
+# ---------------------------------------------------------------------------
+
+INV_CAP = 36           # 背包槽位（curriculum.py:205 `{inventory_used}/36`）
+INV_FULL = 33          # 满格阈值（curriculum.py:251 `inventoryUsed >= 33`）
+# progress==0 游程兜底（2026-11-18 浅蔚口径：连续 3 次无进展 → 停，交人看
+# 分段 session）。progress 的口径照原版 :133-135 = len(completed_tasks)；
+# skip **不占背包格** —— 原版 inventory 只装采集到的（event["inventory"]
+# 读取口），失败只进 failed_tasks（:342-344），游程是账上的读数，不是格子。
+FAIL_STREAK_STOP = 3
+# 存包阈值（档 B）。**必须是常量**：交给模型决定就退化成「感觉连续」，不可判定。
+# 依据 Voyager `curriculum.py:264-291`：世界规则（progress==0 / inventory full）
+# 是写死的两条 if，不是判官的自由裁量。
+CHAT_PASS_K = 3
+
+# 种子位（第一个 123 的入口）只认这几种来源。见 propose_next_task 的来源闸门。
+# 空串 = 老调用口径（裸 str 传 queue），按人导入处理，保持向后兼容。
+_SEED_ORIGINS = ("human", "human_import", "manual")
+
+
+_SITE_RE = re.compile(
+    r"(?<![\w/.-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py)"
+    r"(?:::[A-Za-z_][A-Za-z0-9_]*)?")
+_SYM_TAIL_RE = re.compile(r"\.py\s*(?:::|的\s*)([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def parse_sites(text: str, root: str) -> list[str]:
+    """一段文本（会话事件里的 code/result/题面）→ 真实存在的落点。
+
+    **不查任何预设清单**：只在文本里找 `.py` 路径，再拿 `os.path.isfile`
+    实查确认。这就是原版 `event["inventory"]` 的口径 —— 采集到了才有，
+    没采到就没有；世界里总共多少从来不用知道。
+
+    为什么不再全仓扫描（2026-11-18 用户口径）：「内容物是跑出来的，不是预设
+    的」。旧实现 `repo_sites()` 会先把 1480 个符号列成全集再减已证，
+    这在语义上等于「书单」，也正是 `graph_books.next_task` 需要存在的理由。
+
+    返回形如 `a/b.py::func`（能定位到符号）或 `a/b.py`；去重保序。
+    """
+    import os as _os
+    s = str(text or "")
+    if not s or not root or not _os.path.isdir(root):
+        return []
+    out: list[str] = []
+    for m in _SITE_RE.finditer(s):
+        rel = m.group(1).replace("\\", "/").lstrip("./")
+        # 与 repo_observation 同一过滤：调试残渣不当落点（2026-11-17 实测）
+        base = rel.rsplit("/", 1)[-1]
+        if base.startswith("_probe") or ".bak" in base:
+            continue
+        if not _os.path.isfile(_os.path.join(root, rel)):
+            continue
+        hit = rel
+        tail = _SYM_TAIL_RE.search(s, m.end() - 4)
+        if tail:
+            sym = tail.group(1)
+            try:
+                import ast as _ast
+                with open(_os.path.join(root, rel),
+                          encoding="utf-8", errors="ignore") as f:
+                    tree = _ast.parse(f.read())
+                names = {n.name for n in tree.body
+                         if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef,
+                                           _ast.ClassDef))}
+                if sym in names:
+                    hit = f"{rel}::{sym}"
+            except Exception:
+                pass
+        if hit not in out:
+            out.append(hit)
+    return out
+
+
 def _norm(q: str) -> str:
     return re.sub(r"[\s，。？！,.?!：:；;“”\"'（）()]+", "", str(q or "")).lower()
 
@@ -439,6 +505,32 @@ class CurriculumAgent:
         self.completed_tasks: list[str] = []
         self.failed_tasks: list[str] = []
         self._failed_why: dict[str, str] = {}
+        # 背包（2026-11-18）：一格 = 一次会话，格内明细 = 这次会话跑出来的
+        # 落点/闭合维度。与原版两本账**分开存**，绝不混账。
+        self.slots: dict[str, dict[str, Any]] = {}
+        self.batch: int = 0              # 归档批次（只作 chest 标签，不当档位判据）
+        self.chests: list[dict[str, Any]] = []
+        # 已封到第几条 chat exchange（per topic）。没有它，同一段 interrogative
+        # 游程会在每次出题时被反复封格（实测：slots 涨、r_site 不降 → 每轮封一格）。
+        # 记「封点」而不是删 exchange：exchange 是 append-only（route.ts:85）。
+        self.sealed_marks: dict[str, int] = {}
+        # 种子（人给的第 0 题）：只记账，不挂任何触发。2026-11-19 撤掉
+        # pending_verdict —— 验收归种子闭合处，容量事件不承担判定职责。
+        self.seed_task: str = ""
+        # 种子闭合验收（2026-11-19）：种子 progress 闭合时由 chat 账本判一次
+        # 「这段产出属不属于 phase 产物」（可推进性 r_site）。
+        #   ""          未判定
+        #   no_sample   一次过、没问过 chat → 无从判定（不误判、不重做）
+        #   passable    r_site >= CHAT_PASS_K → 分配可推进性
+        #   stuck_final 重做 SEED_RETRY_MAX 次仍推不动 → 停机信号（交人）
+        self.seed_verdict: str = ""
+        self.seed_retry_streak: int = 0
+        # progress==0 游程（原版 skip：失败不推进 progress 只换题，:342-344；
+        # 连续 FAIL_STREAK_STOP 次 → scene_learn 主循环兜底停）。
+        self.fail_streak: int = 0
+        # chat 账本归属（原版 Phase2Data 是 per-session；自由学里 per-topic）。
+        # 空 = 用 scene_id。只决定读哪个文件，不改变 chat 的任何语义。
+        self.chat_topic: str = ""
         self._load()
 
     # ---------- 持久化（原版 :44-60 resume 读回两本账） ----------
@@ -461,6 +553,53 @@ class CurriculumAgent:
                 self._failed_why = {str(k): str(v) for k, v in w.items()}
         except Exception:
             pass
+        try:
+            inv = json.loads((self._dir / "inventory.json").read_text("utf-8"))
+            if isinstance(inv, dict):
+                self.slots = {str(k): dict(v or {})
+                              for k, v in (inv.get("slots") or {}).items()}
+                self.batch = int(inv.get("batch") or 0)
+                self.chests = list(inv.get("chests") or [])
+                self.sealed_marks = {str(k): int(v or 0)
+                                     for k, v in (inv.get("sealed") or {}).items()}
+                self.seed_task = str(inv.get("seed_task") or "")
+                self.seed_verdict = str(inv.get("seed_verdict") or "")
+                self.seed_retry_streak = int(inv.get("seed_retry_streak") or 0)
+                self.fail_streak = int(inv.get("fail_streak") or 0)
+        except Exception:
+            pass
+        # 旧账迁移（2026-11-18）：covered_sites.json 是「落点全集 - 已证」时代的
+        # 账本，形如 {site: [task,…]}。折成一格一格（task 当会话键），读一次就
+        # 不再回写 —— 不丢历史，也不让两套口径并存。
+        if not self.slots:
+            try:
+                cs = json.loads((self._dir / "covered_sites.json").read_text("utf-8"))
+                for site, tasks in (cs.get("sites") or {}).items():
+                    for t in (tasks or []):
+                        key = str(t)[:80] or str(site)
+                        slot = self.slots.setdefault(
+                            key, {"sites": [], "dims": [], "rounds": 0,
+                                  "at": ""})
+                        if str(site) not in slot["sites"]:
+                            slot["sites"].append(str(site))
+                self.batch = int(cs.get("granularity") or 0)
+                self.chests = list(cs.get("chests") or [])
+            except Exception:
+                pass
+        # 退役格（2026-11-25）：材料本身就是坏的 —— slots 里那格的 q 只是
+        # 上一题的 topic id（"learn_8f424f25"），而那个 topic 落盘的 main.py
+        # 是 1411 字模型思考、不是程序。拿它当材料出的派生题（读 main.py
+        # 列顶层符号）正确答案是「0 个符号、文件不合法」，跑出来的账全是噪声。
+        # 退役清单单独放文件、不进 _save 的写回路径：在跑的旧实例 _save 时
+        # 会把格子写回来，靠这里每次 _load 重新剔掉，才撤得干净。
+        # 只剔 slots，sealed 保留 —— 那个封点标记同时挡住「同一 topic 再封一次」。
+        try:
+            _rt = json.loads(
+                (self._dir / "retired_slots.json").read_text("utf-8"))
+            for _k in (_rt.get("slots") or []):
+                self.slots.pop(str(_k), None)
+        except Exception:
+            pass
 
     def _save(self) -> None:
         (self._dir / "completed_tasks.json").write_text(
@@ -469,10 +608,243 @@ class CurriculumAgent:
             json.dumps(self.failed_tasks, ensure_ascii=False, indent=2), "utf-8")
         (self._dir / "failed_why.json").write_text(
             json.dumps(self._failed_why, ensure_ascii=False, indent=2), "utf-8")
+        (self._dir / "inventory.json").write_text(
+            json.dumps({"slots": self.slots,
+                        "batch": self.batch,
+                        "chests": self.chests,
+                        "sealed": self.sealed_marks,
+                        "seed_task": self.seed_task,
+                        "seed_verdict": self.seed_verdict,
+                        "seed_retry_streak": self.seed_retry_streak,
+                        "fail_streak": self.fail_streak},
+                       ensure_ascii=False, indent=2), "utf-8")
 
     @property
     def progress(self) -> int:
         return len(self.completed_tasks)
+
+    # ---------- 背包（一格 = 一次会话；明细 = 会话跑出来的东西） ----------
+    @property
+    def inventory_used(self) -> int:
+        """占了几格（原版 `inventoryUsed`，curriculum.py:205）。一格 = 一个会话。"""
+        return len(self.slots)
+
+    @property
+    def inventory_full(self) -> bool:
+        """原版 :251 `if inventoryUsed >= 33:` —— 满了就去存箱。"""
+        return self.inventory_used >= INV_FULL
+
+    def slot_key(self, task: str) -> str:
+        """一格的键 = 这次会话。MVE 的 session 本来就按 question 落
+        （`session_state._cache_path`），所以题面就是会话键，不需要另造 id。"""
+        return _norm(task)[:80] or f"slot{len(self.slots)}"
+
+    def slot_content(self, task: str) -> dict[str, Any]:
+        """读这次会话**跑出来的**东西 —— 原版 `event["inventory"]` 的读取口。
+
+        数据来源：`maieutic_scaffold.load_session_events(scene, question)` 的
+        append-only 事件流。不猜、不扫全集：
+          sites  ← `dim_attempt` 的 code/result 里出现、且 `os.path.isfile` 实查
+                   存在的 .py（有符号就记 `::符号`）
+          dims   ← `dim_attempt` 里 `closed=True` 的 dim_id
+          rounds ← 事件里最大的 round
+        读不到事件（旧账 / 外部题）才退回只读题面；再没有就是空格子。
+        """
+        import time as _t
+        sites: list[str] = []
+        dims: list[str] = []
+        rounds = 0
+        try:
+            import maieutic_scaffold as _ms
+            evs = _ms.load_session_events(self.scene_id, task) or []
+        except Exception:
+            evs = []
+        root = self._material_root() if self._is_grounded() else ""
+        for e in evs:
+            try:
+                rounds = max(rounds, int(e.get("round") or 0))
+            except Exception:
+                pass
+            if str(e.get("kind") or "") == "dim_attempt":
+                did = str(e.get("dim_id") or "")
+                if did and bool(e.get("closed")) and did not in dims:
+                    dims.append(did)
+                if root:
+                    for s in parse_sites(str(e.get("code") or "") + "\n"
+                                         + str(e.get("result") or ""), root):
+                        if s not in sites:
+                            sites.append(s)
+        if root and not sites:
+            # 题面里的落点。verify_claim 硬约束要求「点明要考的模块/函数/文件」
+            # ，所以这一笔仍是实查，不是反查清单。
+            sites = parse_sites(task, root)
+        return {"q": str(task)[:80], "sites": sites, "dims": dims,
+                "rounds": rounds,
+                "at": _t.strftime("%Y-%m-%d %H:%M:%S")}
+
+    def recall_session(self, task: str) -> dict[str, Any]:
+        """会话跑完 → 装一格进背包（原版 :337-339 `completed_tasks.append`
+        的同一步：**只有 success 才记**）。"""
+        slot = self.slot_content(task)
+        self.slots[self.slot_key(task)] = slot
+        return slot
+
+    def _locate(self, task: str) -> str:
+        """题面 -> 落点（chat 游程判定用）。只读题面 + 实查，不查全集。"""
+        if not self._is_grounded():
+            return ""
+        got = parse_sites(task, self._material_root())
+        return max(got, key=len) if got else ""
+
+    @property
+    def needs_seed(self) -> bool:
+        """还没有第一个个例：原版 manual 的「人给题」尚未发生。"""
+        try:
+            return self.pick_band() == "A"
+        except Exception:
+            return False
+
+    def pick_band(self) -> str:
+        """档位。说明书 = Voyager curriculum.py:244-291 的两条硬编码（顺序照抄）：
+          "legacy"  非仓库材料 / 未迁移 → 原路径
+          "A"       progress == 0         → "Mine 1 wood log"（要人给种子，:244）
+          "C"       inventoryUsed >= 33   → "store items in chest"（存箱，:251）
+          "B"       r_site >= K           → 存包：这段连续自述已成，该冻结交付
+          "N"       其余                   → 正常出题
+
+        B 的数据来源是 chat（`chat/route.ts:85` 的 `opusMode` 游程），不是新造的
+        分类器 —— 2026-11-17 用户口径：「人或 agent 与 chat 交互，判断可推进性，
+        从而分割 phase1/2/3 流转」。
+
+        顺序照原版：progress==0 时背包必然是空的，原版一定先给
+        `Mine 1 wood log`（:244 在 :251 之前），不会先存箱 —— 存箱的前提是
+        包里已有货。旧实现把 C 放在 A 前面，是因为当时 C 的判据是
+        `free == 0`（预设全集已证完），不是「背包满」。
+        """
+        if not self._is_grounded():
+            return "legacy"
+        if self.progress == 0:
+            return "A"
+        if self.inventory_full:
+            return "C"
+        if self.r_site >= CHAT_PASS_K:
+            return "B"
+        return "N"
+
+    def _seal_site_batch(self) -> None:
+        """档 B：chat 在同一落点上连续 K 轮 interrogative —— 这段已经成形，
+        冻结成一次交付（装一格），游程清零。
+
+        契约边界（一条都不许越）：chat 自己**不推进任何状态**
+        （`chat/route.ts:85` 只 append exchange），"这段算做完了"是大循环
+        读 `opusMode` 游程得出的判断。人看不到 chat，但它在内部决定
+        「什么时候收这一格」—— 这就是自由学的节拍器。
+
+        与档 C 的区别：C 是背包**满**（容量硬约束，:251），B 是这一段**成形**
+        （内容判据）。两者都只归档，不换世界。
+        """
+        try:
+            import phase2_chat as _pc
+            lt = _pc.read_last_topic(self._dir) or {}
+            topic = str(lt.get("topic") or "") or str(self.scene_id)
+            if topic and topic not in self.slots:
+                self.slots[topic] = self.slot_content(topic)
+            # 记封点：这段游程已经交付过，下次不再从它身上数（append-only，
+            # 不能删 exchange，只能记「数到这里为止」）。
+            try:
+                self.sealed_marks[topic] = len(
+                    _pc.load_exchanges(self._dir, topic) or [])
+            except Exception:
+                pass
+            _pc.record_last_topic(self._dir, topic, r_site=0)
+            self._save()
+            _log_band("档B", f"chat 连续 {CHAT_PASS_K} 轮同落点 → 存包一格"
+                              f"（{self.inventory_used}/{INV_CAP}），游程归零")
+        except Exception:
+            pass
+
+    def _escalate(self) -> bool:
+        """存箱。原版 :251-279「inventory full -> store items in chest」：
+        把这一批会话整包归档（chest），清空背包，继续跑。
+
+        原版存完箱**还在同一个世界里**（不换维度、不换地图），所以这里不再
+        「换粒度」；`batch` 只是归档批次的编号。永远返回 True：
+        没有预设全集，就没有「挖完了」这个可证明的状态 —— 只有环境不可达
+        （本机+联网都关）或出题器提不出新题时才停。
+        """
+        import time as _t
+        self.chests.append({"batch": self.batch,
+                            "used": len(self.slots),
+                            "slots": dict(self.slots),
+                            "at": _t.strftime("%Y-%m-%d %H:%M:%S")})
+        self.slots = {}
+        self.batch += 1
+        self._save()
+        return True
+
+    def chat_exchanges(self) -> list[dict[str, Any]]:
+        """读 chat 账本里的 `opusExchanges`（原版 Phase2Data 的同一列）。
+
+        **只读**。写由 `phase2_chat.append_exchange` 负责 —— 两边不互踩，
+        与「一个组件只有一个提交点」同一条规矩。
+        """
+        try:
+            import phase2_chat as _pc
+        except Exception:
+            return []
+        try:
+            if self.chat_topic:
+                return _pc.load_exchanges(self._dir, self.chat_topic)
+            # 出题侧没有「当前题」，但下一题该选哪儿取决于**上一题挖透了没有**。
+            # 原版这个指针就是 session 本身；MVE 显式存成 last_topic.json。
+            tid = str(_pc.read_last_topic(self._dir).get("topic") or "")
+            return _pc.load_exchanges(self._dir, tid) if tid else []
+        except Exception:
+            return []
+
+    @property
+    def r_site(self) -> int:
+        """r_site = chat 的 mode 游程（2026-11-17 用户口径）。
+
+        数据来源：**人与 agent 与 chat 的交互**（原版 `chat/route.ts:85` 只把
+        `{studentMessage, opusMode, opusResponse}` 追加进 `opusExchanges`）。
+        原版语义（`phase2-chat.ts:12-30`）：
+          · interrogative = 问**自己的代码或推理**  → 在同一落点上深挖
+          · direct        = 问**与本题无关的语法/库** → 离开当前问题
+
+        所以「末尾连续 interrogative 且同一落点」的条数，就是「这个点挖了多深」。
+        它不需要新造任何分类器 —— chat 的 schema 已经强制了二值。
+
+        落点取**最近一条问句**反查的结果：换落点即断（不用外部指定 site，
+        否则调用方可以「声明」自己在哪，又变成自报）。
+        """
+        exs = self.chat_exchanges()
+        if not exs:
+            return 0
+        try:
+            import phase2_chat as _pc
+        except Exception:
+            return 0
+        # 只数「上次封点之后」的那一段：exchange 是 append-only（route.ts:85），
+        # 封过的段不能删，只能记「数到这里为止」，否则同一段会被反复封格。
+        try:
+            _topic = str(_pc.read_last_topic(self._dir).get("topic") or "")
+            _sealed = int(self.sealed_marks.get(_topic) or 0)
+            if _sealed > 0:
+                exs = exs[_sealed:]
+                if not exs:
+                    return 0
+        except Exception:
+            pass
+        last = str(exs[-1].get("studentMessage") or "")
+        site = self._locate(last)
+        if site:
+            return _pc.chat_streak(exs, locate=self._locate, site=site)
+        return _pc.chat_streak(exs)
+
+    def recall_site(self, task: str) -> bool:
+        """兼容旧名：把这次会话装进背包（一格）。见 `recall_session`。"""
+        return bool(self.recall_session(task))
 
     # ---------- 观察（原版 :150-224） ----------
     def local_enabled(self) -> bool:
@@ -507,55 +879,15 @@ class CurriculumAgent:
         except Exception:
             return True
 
-    def _book_text(self) -> str:
-        """书单场景的课程投影（graph_books.render_text + 本单元原文摘录）。
-
-        只在场景真的 seed 过书单（P 的 709 个单元）时非空，别的场景走原来的
-        SQL / 工作区观察面。缓存一次，出题器一轮里会问很多次。
-        """
-        cache = getattr(self, "_book_text_cache", None)
-        if cache is not None:
-            return cache
-        self._book_text_cache = ""
-        try:
-            import graph_books
-            # limit=1：只把**当前单元**这一行摆给出题器。给 6 行时实测它会
-            # 从窗口里挑一个"好出题"的（当前是 Similarity，却出了 Circles 的
-            # 圆面积），出题范围就被窗口宽度带偏了。
-            head = str(graph_books.render_text(self.scene_id, limit=1) or "").strip()
-            if not head:
-                return ""
-            # 光有章节名还是「照标题编题」（实测 Similarity 出勾股）。真有 PDF
-            # 的书把这一节对应页的原文也贴进来，题才有出处。没有原文（其余
-            # 70 本只有模板单元）就只给进度，不伪造来源。
-            tail = ""
-            try:
-                import book_text
-                import graph_books as _gb
-                cur = _gb.plan(self.scene_id)
-                if cur:
-                    _bid, _i = _gb.parse_unit_key(str(cur.get("module_id") or ""))
-                    if _bid and _i:
-                        tail = book_text.scene_hint(_bid, _i)
-            except Exception:
-                tail = ""
-            self._book_text_cache = (head + ("\n\n" + tail if tail else "")).strip()
-        except Exception:
-            pass
-        return self._book_text_cache
-
     def render_observation(self) -> dict[str, str]:
         import local_agent
         local_ok = self.local_enabled()
         net_ok = self.net_enabled()
-        # ---- 书单场景：数据源是「当前单元」，不是库也不是文件 ----
-        # 2026-11-14 实测：P 场景目录里有个空的 scene.duckdb，scene_profile 就把它
-        # 判成 kind=scene，观察面变成「SQL 库 + 实查结构（空表）」，于是连出
-        # 「查询当前数据库中共有多少张表」。书单场景必须先走这条岔路。
         # 代码取证场景（2026-11-17 用户拍板「自由学就是 Voyager 那套：人不
-        # 打扰、一句话、无单元无地图」）：观察面 = 仓库实查（Nearby blocks
-        # 同构），状态 = completed/failed 两本账。**不注入书单进度**——那是
-        # 地图，不是自由学；S 虽然也有 books_json，这里必须把它绕开。
+        # 打扰、一句话、无单元无地图」）：观察面 = 仓库实查（nearby_blocks
+        # 同构），状态 = 背包 + completed/failed 两本账。
+        # 2026-11-18：书单分支已删 —— 材料入口只剩「背包」一个（见文件头
+        # 背包段注释）。其它材料一律倒进仓库文件夹当材料，不再走单元/书单。
         if self._is_grounded():
             done_g = ("；".join(self.completed_tasks[-20:])
                       if self.completed_tasks else "None")
@@ -563,6 +895,12 @@ class CurriculumAgent:
                         if self.failed_tasks else "None")
             wo_g = "；".join(f"{k[:40]}（{v[:80]}）"
                             for k, v in list(self._failed_why.items())[-8:])
+            # 背包行照抄原版 :205 `Inventory ({inventory_used}/36): {inventory}`：
+            # 只报「占了几格 + 格里是哪些会话」，**不报共多少** —— 世界方块
+            # 总数原版从来没有出现在观察面上。
+            _recent = list(self.slots.values())[-6:]
+            inv_line = "; ".join(str(v.get("q") or "?")[:26]
+                                 for v in _recent if isinstance(v, dict)) or "Empty"
             return {
                 "biome": ("环境：一个**真实代码仓库**（原机）。没有 SQL 库、没有"
                           "教材书单；任务是**证明仓库的声明与它的真实行为不一致**。\n\n"),
@@ -570,34 +908,14 @@ class CurriculumAgent:
                 "chests": ("整场只有一个目标：B ⊆ A，证明 B ≠ A。"
                            "不分关卡、不分章节、不报进度。\n"
                            f"已学会的技能（可复用配方）: {self._skill_count()} 条\n\n"),
+                # 逐字照原版 :205，不追加任何内部状态：r_site（chat 游程）
+                # 是档位判定用的账，原版 curriculum 看不到 opusMode 游程，
+                # 观察面上也不该出现 —— 让出题器按「背包里有什么」出题。
+                "inventory": (f"Inventory ({self.inventory_used}/{INV_CAP}): "
+                              f"{inv_line}\n\n"),
                 "completed_tasks": f"Completed tasks so far: {done_g}\n\n",
                 "failed_tasks": (f"Failed tasks that are too hard: {failed_g}\n\n"
                                  + (f"为什么失败: {wo_g}\n\n" if wo_g else "")),
-            }
-
-        book = self._book_text()
-        if book:
-            done_b = ("；".join(self.completed_tasks[-20:])
-                      if self.completed_tasks else "None")
-            failed_b = ("；".join(self.failed_tasks[-20:])
-                        if self.failed_tasks else "None")
-            wo_b = "；".join(f"{k[:40]}（{v[:80]}）"
-                            for k, v in list(self._failed_why.items())[-8:])
-            return {
-                "biome": ("环境：一条**教材书单自学路线**（按单元顺序逐关推进）。"
-                          "没有 SQL 库、没有数据文件 —— 任务是**数学题**本身，"
-                          "不是查表、也不是查目录。\n\n"),
-                "nearby_blocks": ("数据源：None（书单场景不查库、不读文件）。"
-                                  "下一题只能从「当前单元」的知识点范围里出，"
-                                  "答案靠推导与计算得到，不靠检索。\n\n"),
-                "chests": (book
-                           + f"已学会的技能（可复用配方）: {self._skill_count()} 条\n\n"),
-                "completed_tasks": f"Completed tasks so far: {done_b}\n\n",
-                "failed_tasks": (
-                    f"Failed tasks that are too hard: {failed_b}\n\n"
-                    + (f"为什么失败: {wo_b}\n\n" if wo_b else "")
-                    + ("（失败题按规则 4：出它**前置的、现在就能做对**的小题，"
-                       "不要原样重出。）\n\n" if self.failed_tasks else "")),
             }
 
         # kind=scene（场景自有 duckdb）→ 观察面给**实查的表结构 + 枚举值**，
@@ -657,36 +975,16 @@ class CurriculumAgent:
         }
 
     def _curriculum_text(self) -> str:
-        """课程进度（图谱的投影）：学过哪几关、当前该攻哪一关。
+        """课程进度投影。**2026-11-18 起恒为空**。
 
-        这不是另一本账 —— 它就是知识图谱上 topic 节点的完成度
-        （graph_curriculum.progress）。出题器看到「第 1 关还差 1 题」才知道
-        该出哪一关的题；原来只有「已学会技能 N 条」一个计数，它唯一能看的
-        结构化状态就是表 schema，于是只能出「有多少章 / 多少行」的计数题。
-        场景库里没有 math 课程表时静默返回空串。
+        原来这里注入书单单元/单元规划进度（`graph_books.render_text` /
+        `graph_curriculum.render_text`），让出题器知道「该出哪一关」。那是
+        「地图」，不是 Voyager：原版 curriculum 的观察面只有 nearby_blocks +
+        inventory + 两本账（curriculum.py:194-209），没有关卡。
+        材料入口收敛成「一个背包」后，这一段自然退场；保留方法名是为了
+        调用方不用改（render_observation 的通用分支还在拼它）。
         """
-        cache = getattr(self, "_cur_text", None)
-        if cache is not None:
-            return cache
-        self._cur_text = ""
-        # 取证场景没有地图可注入（2026-11-17）：书单进度是"该走哪条路"，
-        # 自由学只给"能碰到什么"（见 render_observation 的仓库实查分支）。
-        if self._is_grounded():
-            return ""
-        # 两类场景共用同一段观察位：
-        #   有题库（N）→ graph_curriculum：关 = 教材的一节，进度按可算题算；
-        #   无题库（P）→ graph_books：关 = 书的一个单元，题由模型按单元现场出。
-        # 先问 graph_books（只对 seed 过书单的场景有内容），再退回 curriculum。
-        for mod in ("graph_books", "graph_curriculum"):
-            try:
-                m = __import__(mod)
-                t = str(m.render_text(self.scene_id) or "").strip()
-            except Exception:
-                t = ""
-            if t:
-                self._cur_text = t + "\n\n"
-                break
-        return self._cur_text
+        return ""
 
     def _biome_text(self, local_ok: bool, net_ok: bool = True) -> str:
         if not local_ok and not net_ok:
@@ -741,8 +1039,28 @@ class CurriculumAgent:
             ——「不停」是原版 while True 的本义，本机关不等于没得学；
           · 本机 + 联网**都关** → 才是"没有可学的环境"，如实返回空。
         """
-        for q in (queue or []):
-            q = str(q or "").strip()
+        # ---- 来源闸门（2026-11-18）：种子位只认「人给的题」 ----
+        # 原版 `curriculum.py:322-330` 的 manual 是 input("Enter task: ") 人给；
+        # auto 给的是常量 "Mine 1 wood log"（:264-266）—— 两条都不经过 LLM。
+        # 所以「系统自己出的题」不能顶这个位，否则第 0 圈由系统自证。
+        # 之前这里把 queue 里**任何**字符串都当人导入，而 scene_learn 会把
+        # graph_books.next_task 的图谱/书单题塞进 queue → 系统题冒充种子。
+        # 现在来源是**结构字段**，不靠调用方自觉：
+        #   str                        → 人导入（向后兼容）
+        #   {"question":…,"origin":…}  → origin 非空且不在 _SEED_ORIGINS 即非种子
+        _human_q, _auto_q, _refused = "", "", 0
+        for _it in (queue or []):
+            if isinstance(_it, dict):
+                q = str(_it.get("question") or "").strip()
+                origin = str(_it.get("origin") or "").strip()
+            else:
+                q, origin = str(_it or "").strip(), ""
+            if origin and origin not in _SEED_ORIGINS:
+                # 系统出的题：不占种子位，但也不丢 —— 档 A 之外仍可用它出题
+                _refused += 1
+                if q and q not in self.completed_tasks and not _auto_q:
+                    _auto_q = q
+                continue
             # ⚠️ 这里只查 completed，**不查 failed**（2026-10-24 机制修复）：
             #   queue 是 scene_learn 从 coach_log 待学账里筛出来的人导入题
             #   （原版 manual 的人给题对应物）。原版 failed 账约束的是**自动
@@ -750,17 +1068,57 @@ class CurriculumAgent:
             #   人给的题不该被它上一次的失败记录永久拉黑——否则「导入→学→
             #   重试」闭环第 3 步永远走不通（实测工资题就是这样被屏蔽的）。
             #   失败题的重试节奏（沉底、防单轮死循环）由 scene_learn 管。
-            if q and q not in self.completed_tasks:
-                return q, "人导入的待学问题（原版 manual 模式对应物）"
+            if q and q not in self.completed_tasks and not _human_q:
+                _human_q = q
+        if _human_q:
+            if not self.seed_task:
+                # 种子 = 人给的第 0 题（原版 manual 的 input，:322-330；auto
+                # 的 "Mine 1 wood log" 也是写死的第 0 题，:244-247）。只记
+                # 一次，自由学换题不改它。存箱批的种子结论判定（scene_learn
+                # 主循环，原版 voyager.inference :403-434 同构）重跑这一题。
+                self.seed_task = _human_q
+                self._save()
+            return _human_q, "人导入的待学问题（原版 manual 模式对应物）"
         # 原版 :264-291 在交给 LLM 之前先走硬编码分支（inventory 满 → 固定任务）。
         # MVE 的对应物就是这条：先看**有没有任何可用的取数手段**。
         # 2026-10-19 第一版这里把"工作区没文件"也当成没得学，用户实测纠偏：
         # Scene D（阿斯伯格）本机关、联网开着，点「练题」课程直接退 ——
         # 但知识型拓展根本不需要本机文件。
+        # ---- 档 A：progress == 0 → **要种子，不自己发明第一个题** ----
+        # 原版两条路都不让系统编第一题：manual 是人 input 给的（:322-330），
+        # auto 给的是常量 "Mine 1 wood log"（:264-266）。人导入的题在上面的
+        # queue 循环已被取走；到这里还没有，就说明**还没有种子**。
+        if self.pick_band() == "A":
+            return "", SEED_REQUIRED_MSG + (
+                f"\n（另有 {_refused} 道**系统自己出的**题被挡在种子位之外："
+                "原版 manual 的第一个题只能由人给，系统出的题不能自证第 0 圈。）"
+                if _refused else "")
         if not self.local_enabled() and not self.net_enabled():
             return "", ("可学的抓手全被关掉了：本机取数能力和联网能力都处于关闭"
                         "状态。把至少一组能力打开（面板「能力开关」），或导入要学"
                         "的问题后再启动。")
+        # ---- 档 C：背包满（inventoryUsed >= 33）→ 存箱 ----
+        # 原版 :250-279 `if inventoryUsed >= 33: return "store items in chest"`。
+        # 存完箱还在同一个世界里继续挖（不换粒度、不到顶）。没有预设全集，
+        # 也就没有「这里学完了」这个可证明状态 —— 停只有两种：能力全关、
+        # 或出题器连续提不出新题。
+        if self.pick_band() == "C":
+            _used = self.inventory_used
+            self._escalate()
+            _log_band("档C", f"背包满（{_used}/{INV_CAP}）→ 存箱第 "
+                             f"{len(self.chests)} 批，背包清空继续")
+            # 2026-11-19 撤：存箱退回**纯容量动作**（原版 :251-279 只是把满包
+            # 挪进 chest、继续在同一世界挖）。把种子验收绑在容量事件上是写死
+            # 条件 —— 容量只负责腾地方，验收归种子闭合处。
+        # ---- 档 B：chat 游程满 → 这一段成形，存包一格继续 ----
+        # 2026-11-18：人看不到 chat（它是内部传感器），但它的 mode 游程在内部
+        # 决定「什么时候收这一格」。之前这里只是返回一个标签，没有任何动作。
+        if self.pick_band() == "B":
+            self._seal_site_batch()
+        if _auto_q:
+            # 档 A 之外，系统出的题照用（原版 auto 的常态）；只是标注来源，
+            # 让日志/观察面能分清「人给的」与「自己出的」。
+            return _auto_q, "自主出题（非人导入）"
         return self.propose_next_ai_task(max_retries=max_retries)
 
     def _is_grounded(self) -> bool:
@@ -789,12 +1147,29 @@ class CurriculumAgent:
             return str(self.scene_dir or "")
 
     def has_environment(self) -> bool:
-        """工作区里有没有东西可探索（原版：nearby_blocks 非空才谈得上出任务）。"""
+        """工作区里有没有东西可探索（原版：nearby_blocks 非空才谈得上出任务）。
+
+        ⚠️ 2026-11-25 修判据（用户拍板「不要空靶场编造题」）：旧判据是
+        「inventory 有条目」—— 空目录（连 .wb_serve 这种内部目录）都算，
+        实测 DEV 靶场只有 `life game/` 空目录 + `.wb_serve/` 日志就返回 True，
+        于是「工作区没文件、禁止出文件题」的警告根本不注入，出题器对着
+        空靶场编出 game_of_life.py。改成「有真实文件」：跳过点开头的
+        内部目录与缓存目录，任何一层有普通文件才算有环境。
+        """
         if not self.scene_dir or not self.local_enabled():
             return False
+        import os as _os_he
         try:
-            import local_agent
-            return bool(local_agent.inventory(self.scene_dir, limit=1))
+            root = str(self.scene_dir)
+            if not _os_he.path.isdir(root):
+                return False
+            for _dp, _dn, _fn in _os_he.walk(root):
+                _dn[:] = [d for d in _dn
+                          if not d.startswith(".")
+                          and d not in ("__pycache__", "node_modules", "venv")]
+                if _fn:
+                    return True
+            return False
         except Exception:
             return True          # 探不动就按有环境（不因探测失败而假装没得学）
 
@@ -808,6 +1183,12 @@ class CurriculumAgent:
           · raise 时把最后原因带进消息 —— 原版只有一句 "Max retries reached"，
             线上看到它根本不知道是"模型没按格式"还是"全是重复"。
         """
+        # 档 A 闸门（2026-11-17）：progress == 0 且没有种子 -> 不出题。
+        # 放在这里而不是只放 propose_next_task，是因为 propose_for（turing 模式
+        # 的出题路径）直接调本函数；只在上面拦，旁路照样能自己发明第一题。
+        if self.pick_band() == "A":
+            return "", SEED_REQUIRED_MSG
+
         if max_retries <= 0:
             raise RuntimeError(
                 "Max retries reached, failed to propose ai task."
@@ -815,10 +1196,7 @@ class CurriculumAgent:
         # 环境模式：没文件（或本机关）时切换到知识型拓展 —— 不然模型只能对着
         # "工作区"这个词编文件名（2026-10-19 实测连出 3 道 room_data.txt）。
         mode = ""
-        book_mode = bool(self._book_text())
-        # 书单场景不加「知识型拓展」那段：它要求出定义/区别/机制类问题，与
-        # 「按当前单元出一道数学题」直接打架（_SYSTEM_BOOKS 已写清边界）。
-        if not book_mode and not self.has_environment():
+        if not self.has_environment():
             local_ok, net_ok = self.local_enabled(), self.net_enabled()
             mode = ("\n\n本次环境模式（重要）：\n"
                     f"- 本机取数能力：{'开' if local_ok else '关'}；"
@@ -834,73 +1212,68 @@ class CurriculumAgent:
                          "的领域。\n")
         user = (self.render_human_message() + mode
                 + "\n请按系统要求输出 Task: 与 Context: 两行。")
-        if book_mode and not self._is_grounded():
-            # 2026-11-14 实测：当前单元是 Similarity，模型却出了「直角三角形已知
-            # 两边求第三边」——那是下一个单元的内容。光在上下文里标「当前」不够，
-            # 这里把合法范围单独钉一遍（动态取，不写死任何单元名）。
-            try:
-                import graph_books as _gbp
-                _cur = _gbp.plan(self.scene_id) or {}
-            except Exception:
-                _cur = {}
-            if _cur:
-                user += ("\n\n本轮唯一合法的出题范围：当前单元「%s」（%s，L%s）。"
-                         "题面必须考这个单元的知识点；考到别的单元会判不合格"
-                         "退回重出。" % (_cur.get("title") or "",
-                                        _cur.get("book") or "",
-                                        _cur.get("level") or "?"))
-            # 可取证约束（2026-11-17）：verify_claim 场景的判据是「引用仓库
-            # 里真实 file:line 并通过机检」。实测出题器爱造纯假设数据的计算题
-            # （"三层图谱里列出所有 A→D 路径"）—— 这类题与仓库无关、天生
-            # 没有可引用的代码，判据不可满足（977s 真跑 + critic 判做到，
-            # 最后被机检拒收）。所以按声明把出题形态锁在「考真实代码行为」。
-            try:
-                import scenes as _sc_ca
-                if bool((_sc_ca.get_scene(str(self.scene_id or "")) or {}).get(
-                        "verify_claim")):
-                    user += ("\n\n【出题形态硬约束】本场景的答案必须能被"
-                             "**仓库里真实的 file:line 引用**验证（判卷会机检"
-                             "行号存在且内容匹配）。所以：\n"
-                             "1. 题目必须考**这个单元对应模块的真实代码行为**"
-                             "（某函数怎么判重、某分支返回什么、某字段谁写谁读、"
-                             "某守卫在什么条件下生效）；\n"
-                             "2. 题面里点明要考的模块/函数/文件，让答题者能"
-                             "read_file 去核对；\n"
-                             "3. **禁止**出只依赖题面假设数据的纯计算题/推演题"
-                             "（例如「假设有节点 A、B，请枚举所有路径」）——"
-                             "那种题没有代码可引，判据不可满足。")
-            except Exception:
-                pass
-            # 已登记问题避重（2026-11-17）：见上——精确去重挡不住换措辞，
-            # 把清单交给模型判，别加相似度阈值（会误杀合法新题）。
-            try:
-                import req_registry as _rr_cal
-                _seen = [str((x or {}).get("question") or "")
-                         for x in (_rr_cal.list_reqs(str(self.scene_id or ""))
-                                   or [])]
-                _seen = [q for q in _seen if q]
-                # 同一问句重复登记（里程碑重试/多次派发）只占一个名额：
-                # 实测 23 次派发同一题后，12 个名额被同名刷满，清单形同虚设。
-                _dd, _seen = set(), []
-                for _q in _seen:
-                    if _q not in _dd:
-                        _dd.add(_q)
-                        _seen.append(_q)
-                _seen = _seen[-12:]
-                if _seen:
-                    user += ("\n\n本场景已登记过这些问题（含正在学的，别重复）：\n"
-                             + "\n".join("- " + q[:140] for q in _seen)
-                             + "\n\n**不要**再出考同一个点、同一问法的题——换个"
-                               "措辞不算新题；要出就出这个单元里上面这些题没"
-                               "覆盖的部分。")
-            except Exception:
-                pass
+        # 可取证约束（2026-11-17）：verify_claim 场景的判据是「引用仓库
+        # 里真实 file:line 并通过机检」。实测出题器爱造纯假设数据的计算题
+        # （"三层图谱里列出所有 A→D 路径"）—— 这类题与仓库无关、天生
+        # 没有可引用的代码，判据不可满足（977s 真跑 + critic 判做到，
+        # 最后被机检拒收）。所以按声明把出题形态锁在「考真实代码行为」。
+        try:
+            import scenes as _sc_ca
+            if bool((_sc_ca.get_scene(str(self.scene_id or "")) or {}).get(
+                    "verify_claim")):
+                user += ("\n\n【出题形态硬约束】本场景的答案必须能被"
+                         "**仓库里真实的 file:line 引用**验证（判卷会机检"
+                         "行号存在且内容匹配）。所以：\n"
+                         "1. 题目必须考**仓库里某个模块的真实代码行为**"
+                         "（某函数怎么判重、某分支返回什么、某字段谁写谁读、"
+                         "某守卫在什么条件下生效）；\n"
+                         "2. 题面里点明要考的模块/函数/文件，让答题者能"
+                         "read_file 去核对；\n"
+                         "3. **禁止**出只依赖题面假设数据的纯计算题/推演题"
+                         "（例如「假设有节点 A、B，请枚举所有路径」）——"
+                         "那种题没有代码可引，判据不可满足。")
+        except Exception:
+            pass
+        # 已登记问题避重（2026-11-17）：见上——精确去重挡不住换措辞，
+        # 把清单交给模型判，别加相似度阈值（会误杀合法新题）。
+        try:
+            import req_registry as _rr_cal
+            _seen = [str((x or {}).get("question") or "")
+                     for x in (_rr_cal.list_reqs(str(self.scene_id or ""))
+                               or [])]
+            _seen = [q for q in _seen if q]
+            # 同一问句重复登记（里程碑重试/多次派发）只占一个名额：
+            # 实测 23 次派发同一题后，12 个名额被同名刷满，清单形同虚设。
+            _dd, _seen = set(), []
+            for _q in _seen:
+                if _q not in _dd:
+                    _dd.add(_q)
+                    _seen.append(_q)
+            _seen = _seen[-12:]
+            if _seen:
+                user += ("\n\n本场景已登记过这些问题（含正在学的，别重复）：\n"
+                         + "\n".join("- " + q[:140] for q in _seen)
+                         + "\n\n**不要**再出考同一个点、同一问法的题——换个"
+                           "措辞不算新题；要出就出上面这些题没覆盖的部分。")
+        except Exception:
+            pass
+        # 档 A 不在这里：progress == 0 时 propose_next_task 已按原版口径
+        # 返回「要种子」，不再让模型编一道最小题。
         if _feedback:
             user += f"\n\n上一次不行：{_feedback}。请务必换一个**不同**的任务。"
         _grounded_mode = self._is_grounded()
-        msgs = [{"role": "system",
-                 "content": (_SYSTEM_GROUNDED if _grounded_mode
-                             else (_SYSTEM_BOOKS if book_mode else _SYSTEM))},
+        if _grounded_mode:
+            # ★ 2026-11-25 空靶场硬闸（用户拍板「我不要空靶场编造题」）：
+            # grounded 出题器的全部合法性都建立在「实查里有真落点」上。
+            # 仓库 0 个 .py 时没有落点可言 —— 直接不出题，让循环如实退出、
+            # 提示人先投材料。实测：空靶场只靠提示词约束 → 编出
+            # game_of_life.py（文件根本不存在），6 轮全卡死在 P1。
+            _npy = _py_count(self._material_root())
+            if _npy == 0:
+                return "", ("靶场是空的（实查 0 个 .py），出不了代码取证题"
+                            "—— 先把材料放进来（repo_clone / 工作台上传）"
+                            "再启动自由学。")
+        msgs = [{"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": user}]
         try:
             if self._llm is not None:
@@ -915,6 +1288,21 @@ class CurriculumAgent:
         task, context = self.parse_ai_message(text)
         if task and not _too_similar(
                 task, self.completed_tasks + self.failed_tasks):
+            if _grounded_mode:
+                # ★ 2026-11-25 出题后硬校验：题面里出现的 .py 落点必须
+                # 实查命中（os.path.isfile），不命中 = 编造 → 带反馈重出；
+                # 重试耗尽就不出题。提示词第 2 条「落点逐字取自实查」已被
+                # 违反过一次（game_of_life.py），光靠提示压不住，机器闸门兜底。
+                _hit = parse_sites(task, self._material_root())
+                _named = _SITE_RE.findall(task)
+                if _named and not _hit:
+                    _miss = "、".join(sorted(set(_named))[:3])
+                    _why = (f"题面落点 {_miss} 不在仓库实查里（编造的文件名）。"
+                            "落点必须逐字取自实查清单里的真实文件。")
+                    if max_retries > 1:
+                        return self.propose_next_ai_task(
+                            max_retries=max_retries - 1, _feedback=_why)
+                    return "", _why
             return task, context
         why = ("模型输出里没有 `Task:` 行（没按格式）" if not task
                else f"提的题与已完成/失败过的重复：{task[:40]}")
@@ -1012,12 +1400,18 @@ class CurriculumAgent:
         if info.get("success"):
             if task not in self.completed_tasks:
                 self.completed_tasks.append(task)
+            # 落点记进背包（P1）：证成了才算，题面反查不到落点就不记账。
+            self.recall_site(task)
+            self.fail_streak = 0          # 有产出 → progress==0 游程归零
         else:
             if task not in self.failed_tasks:
                 self.failed_tasks.append(task)
             why = str(info.get("critique") or info.get("why") or "")
             if why:
                 self._failed_why[task] = why[:200]
+            # 原版 skip 语义：失败不推进 progress，只换题（:342-344）。游程
+            # 连续 FAIL_STREAK_STOP 次 → 主循环兜底停（浅蔚 2026-11-18）。
+            self.fail_streak += 1
         self.clean_up_tasks()
         self._save()
 
@@ -1071,5 +1465,6 @@ def propose_for(scene_id: str, *, exclude: Iterable[str] = (), llm=None,
         return {"question": "", "basis": [], "why": f"{type(e).__name__}: {e}"}
     if not task:
         return {"question": "", "basis": [],
-                "why": "自动课程提不出下一题（LLM 不可用 / 连续 5 次解析失败 / 全都重复）"}
+                "why": str(context or ("自动课程提不出下一题"
+                                       "（LLM 不可用 / 连续 5 次解析失败 / 全都重复）"))}
     return {"question": task, "basis": [], "why": f"自主出题（{context or '无 context'}）"}

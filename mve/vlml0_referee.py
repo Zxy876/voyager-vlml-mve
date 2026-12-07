@@ -312,6 +312,16 @@ async def _tool_facts(task: Any) -> tuple[list[dict[str, Any]], list[str]]:
     return facts, done
 
 
+async def _ref_run_sql(sql: str) -> dict[str, Any]:
+    """裁判的实跑入口。
+
+    就是**原来那条路**：`vlml_env.execute_custom_sql` → EventDatabase →
+    `duckdb`/`sqlite`。库跟着场景走（vlml_env._effective_db_path），这里不
+    另写任何取数逻辑 —— 标准答案仍然由服务端实跑产出。
+    """
+    return await vlml_env.execute_custom_sql(sql)
+
+
 async def _deterministic_facts(task: Any) -> tuple[list[dict[str, Any]], list[str]]:
     """确定性层：能用 SQL 算的绝不问模型。
 
@@ -326,7 +336,7 @@ async def _deterministic_facts(task: Any) -> tuple[list[dict[str, Any]], list[st
         if spec is None or spec.tool:
             continue
         try:
-            res = await vlml_env.execute_custom_sql(spec.sql)
+            res = await _ref_run_sql(spec.sql)
         except Exception as e:
             print(f"  [裁判·确定性] {p.point} SQL 失败：{type(e).__name__}: {e}")
             continue
