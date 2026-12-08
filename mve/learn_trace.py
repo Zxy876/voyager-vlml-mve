@@ -52,6 +52,26 @@ def row_from_result(result: dict) -> tuple[dict, bool]:
     skills = result.get("skills") or {}
     if not isinstance(skills, dict):
         skills = {}
+    retrieval = result.get("retrieval") or {}
+    if not isinstance(retrieval, dict):
+        retrieval = {}
+    skills_total = None
+    scene_skills_total = None
+    try:
+        import skill_store
+        skills_total = int(skill_store.stats().get("skills") or 0)
+        scene_skills_total = int(skill_store.scene_skill_count(scene))
+    except Exception:
+        pass
+    e2e_ms = result.get("e2e_ms")
+    if e2e_ms is None:
+        try:
+            _started = float(result.get("started_at") or 0)
+            _finished = float(result.get("finished_at") or 0)
+            if _started > 0 and _finished >= _started:
+                e2e_ms = round((_finished - _started) * 1000, 3)
+        except Exception:
+            pass
     return {
         "ts": round(time.time(), 1),
         "scene": scene,
@@ -73,6 +93,13 @@ def row_from_result(result: dict) -> tuple[dict, bool]:
         "gate_addressed": len(gate.get("addressed") or []) if isinstance(gate.get("addressed"), (list, tuple)) else int(gate.get("addressed") or 0),
         "skills_injected": len(result.get("_injected_skill_keys") or []),
         "skills_added": len(skills.get("added") or []),
+        "skills_total": skills_total,
+        "scene_skills_total": scene_skills_total,
+        "retrieve_ms": retrieval.get("retrieve_ms"),
+        "retrieved_n": int(retrieval.get("retrieved_n") or 0),
+        "retrieved_keys": retrieval.get("retrieved_keys") or [],
+        "retrieval_backend": str(retrieval.get("retrieval_backend") or ""),
+        "e2e_ms": e2e_ms,
         "backend": str((result.get("backend") or {}).get("kind") or ""),
         "lit": False,
     }, fetched

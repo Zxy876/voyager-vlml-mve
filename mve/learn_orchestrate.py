@@ -3819,6 +3819,8 @@ async def _start_learning_impl(
         "import_id": imp_id, "import_count": imp_n,
         "req_id": _req_id,
         "started_at": round(time.time(), 1),
+        "started_perf": time.perf_counter(),
+        "retrieval": {},
     }
     if not question:
         out.update(status="failed", why="空问题，无可学")
@@ -4084,7 +4086,8 @@ async def _start_learning_impl(
             import skill_store
             # 技能按场景取（口径与面板一致：本场景 + default）。
             # 跨场景复用 A 的配方去答 B 的问题，就是「场景隔离没做到」的另一种样子。
-            skills = skill_store.retrieve("", question, scene_id=scene)
+            skills = skill_store.retrieve("", question, scene_id=scene,
+                                          timing=out["retrieval"])
             # 可观测：回注了几条、哪几条。技能是新的 primitive（原版
             # action.py:94 `+ skills`），所以这条数就是"能力边界"的可视化 ——
             # 不打印的话，人只能从"学得快没快"猜它有没有生效。
@@ -7557,7 +7560,19 @@ def _record(result: dict[str, Any]) -> None:
     不编造 coverage/score（学习环不判 VLML 分，如实 None，judge=db_evidence）。
     """
     result = dict(result)
-    result["finished_at"] = round(time.time(), 1)
+    _finished_wall = time.time()
+    _finished_perf = time.perf_counter()
+    result["finished_at"] = round(_finished_wall, 1)
+    try:
+        _started_perf = float(result.get("started_perf") or 0)
+        if _started_perf > 0 and _finished_perf >= _started_perf:
+            result["e2e_ms"] = round((_finished_perf - _started_perf) * 1000, 3)
+        else:
+            _started = float(result.get("started_at") or 0)
+            if _started > 0:
+                result["e2e_ms"] = round((_finished_wall - _started) * 1000, 3)
+    except Exception:
+        pass
     _LAST.append(result)
     del _LAST[:-_LAST_MAX]
     # ---- 学习轨迹账 + 技能命中率接现账（2026-11-18 用户拍板）----

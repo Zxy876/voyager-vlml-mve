@@ -541,7 +541,26 @@ def add(
 
 def retrieve(
     topic: str, query: str, top_k: int = RETRIEVAL_TOP_K, *,
-    scene_id: str = "", own_topic: str = "",
+    scene_id: str = "", own_topic: str = "", timing: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """检索入口；可选把本次耗时与命中明细写入 ``timing``。
+
+    ``timing`` 由调用方持有，便于原样落进现有 learn_trace，不另建计时账本。
+    竞赛口径：``retrieve_ms`` 覆盖加载/懒补向量、查询向量化、打分与排序，
+    即检索器完整墙钟耗时，而不是只量最后的排序。
+    """
+    started = time.perf_counter()
+    try:
+        return _retrieve_impl(topic, query, top_k, scene_id=scene_id,
+                              own_topic=own_topic, timing=timing)
+    finally:
+        if timing is not None:
+            timing["retrieve_ms"] = round((time.perf_counter() - started) * 1000, 3)
+
+
+def _retrieve_impl(
+    topic: str, query: str, top_k: int = RETRIEVAL_TOP_K, *,
+    scene_id: str = "", own_topic: str = "", timing: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """照 SkillManager.retrieve_skills：只取 top_k 条进 prompt。
 
@@ -641,6 +660,12 @@ def retrieve(
         item["_own"] = _same
         item["score"] = round(score, 3)
         out.append(item)
+    if timing is not None:
+        timing.update({
+            "retrieved_n": len(out),
+            "retrieved_keys": [str(x.get("key") or "") for x in out],
+            "retrieval_backend": "vector" if _vec_mode else "lexical",
+        })
     return out
 
 
