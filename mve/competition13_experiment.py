@@ -20,6 +20,9 @@
      False)``，与 math_world_experiment.py:183-184 同构；开关经
      actions._save_snapshot() 落盘，子进程 curriculum_auto.py:861 /
      preflight.py:67 / learn_orchestrate.py:280 的 restore_switches() 会生效。
+  6. 自由学 100 题**由 MVE 自己出**（auto 模式队列空自动出题），脚本只按
+     ``baseline + 300`` 写停止信号，不派发题面。启动前执行 ``preflight``
+     硬闸门：对真实渲染出的出题观察面逐字扫描自指材料，不干净就拒绝启动。
 
 诚实边界：
   · 关的是**工具层联网能力**，不关 LLM API（glm-4-flash / embedding-3）——
@@ -375,6 +378,84 @@ def grade_answers(
 
 
 # --------------------------------------------------------------------------
+# 自指污染预检：启动自由学（100 题由 MVE 自己出）之前的硬闸门
+# --------------------------------------------------------------------------
+SELF_REF_MARKERS = (
+    "B ⊆ A", "B≠A", "B != A", "真实代码仓库", "原机", "证明仓库",
+    "仓库对自己的声明", "Cantor", "停机问题", "自指", "自我感知",
+    "围绕自身", "自我拆解", "repo_observation",
+)
+
+
+def preflight_self_reference(scene: str, *, scenes_mod: Any = None,
+                             curriculum_mod: Any = None,
+                             registry_mod: Any = None) -> dict[str, Any]:
+    """断言该场景的自由学出题上下文里没有任何自指材料。
+
+    背景：curriculum_auto.py 的 _is_grounded() 分支（verify_claim 场景）会把
+    「真实代码仓库 / B⊆A / 证明仓库声明与真实行为不一致」写进观察面；那套
+    出题契约会让自由学围绕 MVE 自己拆解，污染本实验的 100 道自发题。
+
+    场景 O 不声明 verify_claim，故该分支不触发；但这里不靠配置猜，而是在
+    启动前对**真实渲染出的观察面**逐字扫描，并检查跨场景残留的历史任务账
+    与已登记题。任一不干净就抛 RuntimeError，拒绝启动自由学。
+
+    模块可注入，便于零联网单元测试。
+    """
+    if scenes_mod is None:
+        import scenes as scenes_mod  # type: ignore[no-redef]
+    if curriculum_mod is None:
+        import curriculum_auto as curriculum_mod  # type: ignore[no-redef]
+    decl = scenes_mod.get_scene(str(scene)) or {}
+
+    agent = curriculum_mod.agent_for(str(scene))
+    grounded = bool(agent._is_grounded())
+    obs = agent.render_observation() or {}
+    obs_text = "\n".join(str(v or "") for v in obs.values())
+    obs_hits = [m for m in SELF_REF_MARKERS if m in obs_text]
+
+    hist_parts = [str(x) for x in (getattr(agent, "completed_tasks", None) or [])]
+    hist_parts += [str(x) for x in (getattr(agent, "failed_tasks", None) or [])]
+    if registry_mod is None:
+        try:
+            import req_registry as registry_mod  # type: ignore[no-redef]
+        except Exception:
+            registry_mod = None
+    if registry_mod is not None:
+        try:
+            hist_parts += [str((x or {}).get("question") or "")
+                           for x in (registry_mod.list_reqs(str(scene)) or [])]
+        except Exception:
+            pass
+    hist_text = "\n".join(hist_parts)
+    hist_hits = [m for m in SELF_REF_MARKERS if m in hist_text]
+
+    checks = {
+        "verify_claim_empty": not bool(decl.get("verify_claim")),
+        "not_grounded": not grounded,
+        "observation_clean": not obs_hits,
+        "history_clean": not hist_hits,
+    }
+    report: dict[str, Any] = {
+        "scene": str(scene), "checked_at": _ts(),
+        "verify_claim": decl.get("verify_claim"),
+        "is_grounded": grounded,
+        "observation_chars": len(obs_text),
+        "biome": str(obs.get("biome") or "")[:200],
+        "checks": checks,
+        "observation_hits": obs_hits, "history_hits": hist_hits,
+        "clean": all(checks.values()),
+    }
+    if not report["clean"]:
+        bad = {k: v for k, v in checks.items() if not v}
+        raise RuntimeError(
+            "自指污染预检未通过，拒绝启动自由学："
+            + json.dumps(bad, ensure_ascii=False)
+            + f"；命中标记 {obs_hits + hist_hits}")
+    return report
+
+
+# --------------------------------------------------------------------------
 # 黑盒：轨迹到 300 停止（外部 supervisor，不改核心循环）
 # --------------------------------------------------------------------------
 def set_stop_requested(path: Path, value: bool, *, why: str = "") -> dict[str, Any]:
@@ -507,8 +588,11 @@ def build_report(
             "report_json": str(report_json), "report_md": str(report_md)}
 
 
-def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
-    """串起 offline → whitebox → grade → free → report。"""
+def cmd_run(args: argparse.Namespace, *,
+            preflight_fn: Callable[[str], dict[str, Any]] | None = None
+            ) -> dict[str, Any]:
+    """串起 preflight → whitebox → grade → free → report。"""
+    pf = (preflight_fn or preflight_self_reference)(args.scene)
     dispatch_whitebox(
         scene=args.scene, whitebox_path=args.whitebox,
         answers_path=args.answers, state_path=args.state,
@@ -528,7 +612,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
                           graded_path=args.graded, skills_path=args.skills,
                           report_json=args.report_json,
                           report_md=args.report_md)
-    return {"grade": grade, "free": free, "report": report}
+    return {"preflight": pf, "grade": grade, "free": free, "report": report}
 
 
 # --------------------------------------------------------------------------
@@ -552,17 +636,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--free-budget", type=int, default=100)
     ap.add_argument("--limit", type=int, default=0, help="只派发前 N 题（调试）")
     ap.add_argument("--poll-interval", type=float, default=2.0)
-    ap.add_argument("--wait-timeout", type=float, default=180.0)
+    ap.add_argument("--wait-timeout", type=float, default=7200.0,
+                    help="supervisor 等待上限（秒）；100 题自由学需数小时，默认 2 小时")
     ap.add_argument("--baseline", type=int, default=None)
     ap.add_argument("--allow-online", action="store_true",
                     help="诊断用：显式不关联网（默认跑测试就关）")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("offline", "whitebox", "grade", "free", "report", "run", "state"):
+    for name in ("offline", "preflight", "whitebox", "grade", "free",
+                 "report", "run", "state"):
         sub.add_parser(name)
     args = ap.parse_args(argv)
 
     if args.cmd == "offline":
         out: Any = go_offline(args.scene, allow_online=args.allow_online)
+    elif args.cmd == "preflight":
+        out = preflight_self_reference(args.scene)
     elif args.cmd == "whitebox":
         out = dispatch_whitebox(
             scene=args.scene, whitebox_path=args.whitebox,
@@ -574,6 +662,7 @@ def main(argv: list[str] | None = None) -> int:
                             graded_path=args.graded, summary_path=args.summary,
                             state_path=args.state)
     elif args.cmd == "free":
+        preflight_self_reference(args.scene)   # 硬闸门：不干净就不许出题
         out = run_free(scene=args.scene, trace_path=args.trace,
                        pilot_state_path=args.pilot_state, state_path=args.state,
                        trace_target=args.trace_target,

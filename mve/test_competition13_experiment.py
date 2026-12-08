@@ -406,3 +406,126 @@ def test_end_to_end_pipeline_is_fully_mockable(tmp_path: Path):
     assert out["stop_signal_sent"] is True
     assert out["trace_lines_now"] == 300
     assert json.loads(pilot.read_text(encoding="utf-8"))["pid"] == 9
+
+
+# --------------------------------------------------------------------------
+# 自指污染预检：100 题由 MVE 自己出，启动前必须干净
+# --------------------------------------------------------------------------
+class FakeAgent:
+    def __init__(self, *, grounded=False, observation=None,
+                 completed=None, failed=None):
+        self._grounded = grounded
+        self._obs = observation if observation is not None else {
+            "biome": "数据源: 这个场景自己的 SQL 库（只读）",
+            "chests": "已学会的技能（可复用配方）: 0 条",
+            "nearby_blocks": "表 Country（11 行）：id, name",
+            "completed_tasks": "Completed tasks so far: None",
+            "failed_tasks": "Failed tasks that are too hard: None",
+        }
+        self.completed_tasks = completed or []
+        self.failed_tasks = failed or []
+
+    def _is_grounded(self):
+        return self._grounded
+
+    def render_observation(self):
+        return self._obs
+
+
+class FakeCurriculum:
+    def __init__(self, agent):
+        self._agent = agent
+
+    def agent_for(self, scene):
+        return self._agent
+
+
+class FakeScenes:
+    def __init__(self, decl=None):
+        self._decl = decl or {"id": "O", "data_source": "bird60.sqlite"}
+
+    def get_scene(self, scene):
+        return self._decl
+
+
+class FakeRegistry:
+    def __init__(self, questions=None):
+        self._q = questions or []
+
+    def list_reqs(self, scene):
+        return [{"question": q} for q in self._q]
+
+
+def test_preflight_clean_sql_scene_passes():
+    r = ex.preflight_self_reference(
+        "O", scenes_mod=FakeScenes(), curriculum_mod=FakeCurriculum(FakeAgent()),
+        registry_mod=FakeRegistry())
+    assert r["clean"] is True
+    assert all(r["checks"].values())
+    assert r["is_grounded"] is False
+    assert r["observation_hits"] == []
+
+
+def test_preflight_rejects_self_ref_observation():
+    obs = {"biome": "环境：一个真实代码仓库（原机）。",
+           "chests": "整场只有一个目标：B ⊆ A，证明 B ≠ A。"}
+    import pytest
+    with pytest.raises(RuntimeError, match="自指污染预检未通过"):
+        ex.preflight_self_reference(
+            "O", scenes_mod=FakeScenes(),
+            curriculum_mod=FakeCurriculum(FakeAgent(observation=obs)),
+            registry_mod=FakeRegistry())
+
+
+def test_preflight_rejects_grounded_verify_claim_scene():
+    import pytest
+    with pytest.raises(RuntimeError, match="自指污染预检未通过"):
+        ex.preflight_self_reference(
+            "S", scenes_mod=FakeScenes({"id": "S", "verify_claim": True}),
+            curriculum_mod=FakeCurriculum(FakeAgent(grounded=True)),
+            registry_mod=FakeRegistry())
+
+
+def test_preflight_rejects_polluted_history():
+    import pytest
+    with pytest.raises(RuntimeError, match="自指污染预检未通过"):
+        ex.preflight_self_reference(
+            "O", scenes_mod=FakeScenes(),
+            curriculum_mod=FakeCurriculum(FakeAgent(
+                completed=["证明仓库的声明与真实行为不一致"])),
+            registry_mod=FakeRegistry(["写一个函数证明 B≠A"]))
+
+
+def test_cmd_run_calls_preflight_before_dispatch(tmp_path: Path):
+    """预检必须在派发之前跑，且不干净时整条流水线不启动。"""
+    import pytest
+    calls: list[str] = []
+
+    class Args:
+        scene = "O"
+        whitebox = _whitebox_file(tmp_path, 1)
+        answers = tmp_path / "answers.jsonl"
+        state = tmp_path / "state.json"
+        trace = tmp_path / "trace.jsonl"
+        pilot_state = tmp_path / "pilot.json"
+        graded = tmp_path / "graded.jsonl"
+        summary = tmp_path / "summary.json"
+        skills = tmp_path / "skills.json"
+        report_json = tmp_path / "r.json"
+        report_md = tmp_path / "r.md"
+        trace_target = 300
+        free_budget = 100
+        limit = 1
+        poll_interval = 0.0
+        wait_timeout = 10.0
+        baseline = 0
+        allow_online = False
+
+    def boom(scene):
+        calls.append("preflight")
+        raise RuntimeError("自指污染预检未通过")
+
+    with pytest.raises(RuntimeError, match="自指污染预检未通过"):
+        ex.cmd_run(Args(), preflight_fn=boom)
+    assert calls == ["preflight"]
+    assert not Args.answers.exists()
