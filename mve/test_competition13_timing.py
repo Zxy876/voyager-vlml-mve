@@ -113,6 +113,7 @@ def test_metrics_aggregate_competition_thresholds(tmp_path):
     assert report["retrieval_latency"]["p95_ms"] == 40
     assert report["e2e_hit_latency"]["p95_ms"] == 2500
     assert report["e2e_all_latency"]["p95_ms"] == 21000
+    assert report["timing_penalty_cases"] == {"gt_4s": 1, "gt_6s": 1}
     assert report["gold"]["execution_accuracy"] == 1.0
     assert report["templates"]["scene"] == 1
     assert report["competition_compliance"]["bm25_only"] is True

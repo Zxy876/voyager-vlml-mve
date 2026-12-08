@@ -129,6 +129,10 @@ def aggregate(trace_path: Path, gold_path: Path, skills_path: Path,
         "e2e_all_latency": _summary(e2e_all),
         "e2e_all_within_20s_rate": _rate(
             sum(1 for n in e2e_all if n <= 20000), len(e2e_all)),
+        "timing_penalty_cases": {
+            "gt_4s": sum(1 for n in e2e_all if n > 4000),
+            "gt_6s": sum(1 for n in e2e_all if n > 6000),
+        },
         "gold": {
             "by_verdict": verdicts,
             "execution_accuracy": _rate(verdicts.get("correct", 0), graded),
@@ -183,6 +187,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| 命中题 E2E ≤3s 比例 | {_pct(report['e2e_hit_within_3s_rate'])} | 100% |",
         f"| 全体 E2E P95 | {_ms(ea['p95_ms'])} ms | ≤20s |",
         f"| 全体 E2E ≤20s 比例 | {_pct(report['e2e_all_within_20s_rate'])} | ≥95% |",
+        f"| >4s / >6s 扣分轮数 | {report['timing_penalty_cases']['gt_4s']} / {report['timing_penalty_cases']['gt_6s']} | -1 / -3 |",
         f"| Gold 执行准确率 | {_pct(gold['execution_accuracy'])} | 诊断项 |",
         f"| 模板数（全库 / 场景） | {templates['all']} / {templates['scene']} | 目标 150 |",
         "",
